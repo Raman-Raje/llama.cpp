@@ -65,6 +65,9 @@ export {
 	isSettingShownOn
 } from './config-helpers';
 
+// Settings search
+export { revealSetting, searchSettingsSections, SETTING_ROW_ATTRIBUTE } from './settings-search';
+
 // CORS Proxy
 export { buildProxiedIconUrl, buildProxiedUrl, buildProxiedHeaders } from './cors-proxy';
 
@@ -223,6 +226,8 @@ export {
 
 // Data URL utilities
 export { createBase64DataUrl } from './data-url';
+export { sleep } from './sleep';
+export { appendTaskOutput, emptyTaskLog } from './background-tasks';
 
 // Header utilities
 export { parseHeadersToArray, serializeHeaders } from './headers';
