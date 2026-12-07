@@ -569,6 +569,13 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         {"FLOAT_TYPEV8", FLOAT_TYPE(8, "f16")},
     };
 
+#if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
+    if (coopmat && f16acc && matmul_id_type == MatMulIdType::NONE) {
+        string_to_spv("matmul_q4_0_f16_tiledk", source_name, merge_maps(merge_maps(base_dict, float_type_dict_f16),
+            {{"COOPMAT_QCOM_TILEDK", "1"}, {"DATA_A_Q4_0", "1"}, {"B_TYPE", "float16_t"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+    }
+#endif
+
     // Shaders with f16 B_TYPE
     string_to_spv(shader_name + "_f32_f16" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict_f16), {{"DATA_A_F32", "1"}, {"LOAD_VEC_A", load_vec}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
 
@@ -721,10 +728,6 @@ void process_shaders() {
 #endif
         }
     }
-
-#if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
-    string_to_spv("matmul_q4_0_f16_tiledk", "mul_mm_tiledk.comp", {{"DATA_A_Q4_0", "1"}}, true, true, false, true);
-#endif
 
     for (const bool& fp16 : {false, true}) {
         std::map<std::string, std::string> base_dict;

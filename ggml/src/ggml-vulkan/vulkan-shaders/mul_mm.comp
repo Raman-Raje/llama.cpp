@@ -22,6 +22,10 @@
 #extension GL_KHR_memory_scope_semantics : enable
 #endif
 
+#ifdef COOPMAT_QCOM_TILEDK
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#endif
+
 #if defined(COOPMAT) || defined(MUL_MAT_ID_USE_SUBGROUPS)
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_ballot : enable
@@ -40,6 +44,7 @@ layout (constant_id = 12) const uint MmTypeA = 0;
 #include "dot_product_funcs.glsl"
 #include "utils.glsl"
 
+#ifndef COOPMAT_QCOM_TILEDK
 #ifndef MULMAT_QUANT
 #ifndef LOAD_VEC_A
 #define LOAD_VEC_A 1
@@ -50,6 +55,7 @@ layout (constant_id = 12) const uint MmTypeA = 0;
 #endif
 
 layout (constant_id = 11) const uint ALIGNED = 0;
+#endif
 
 #ifdef MULMAT_QUANT
 
@@ -77,10 +83,16 @@ uint mm_load_vec_a() {
 #define TO_FLOAT_TYPE FLOAT_TYPE
 #endif
 
+#ifdef COOPMAT_QCOM_TILEDK
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#else
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 #ifndef MULMAT_QUANT
+#ifndef COOPMAT_QCOM_TILEDK
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+#endif
 #if defined(DATA_A_F32)
 layout (binding = 0) readonly buffer A_SCALAR {float data_a_scalar[];};
 #elif defined(DATA_A_F16)
@@ -122,7 +134,9 @@ layout (binding = 0) readonly buffer BUF_Q5_K_P32   { block_q5_K_packed32 data[]
 #endif
 
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
+#ifndef COOPMAT_QCOM_TILEDK
 layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
+#endif
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #ifndef MUL_MAT_ID
 layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
@@ -176,6 +190,19 @@ layout (push_constant) uniform parameter
 #endif
 } p;
 
+#ifdef COOPMAT_QCOM_TILEDK
+#include "tiledk_layout.glsl"
+
+const uint BM = 64;
+const uint BN = 64;
+const uint BK = QUANT_K;
+const uint WM = BM;
+const uint WN = BN;
+const uint TM = BM;
+const uint TN = BN;
+const uint TK = TILEK_U;
+const bool stream_k = false;
+#else
 layout (constant_id = 0) const uint BLOCK_SIZE = 64;
 layout (constant_id = 1) const uint BM = 64;
 layout (constant_id = 2) const uint BN = 64;
@@ -223,12 +250,18 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 
 #include "mul_mm_id_funcs.glsl"
 #include "mul_mm_funcs.glsl"
+#endif
 
 #ifdef MULMAT_QUANT
 #include "iq_shmem_init.glsl"
 #endif
 
 void main() {
+#ifdef COOPMAT_QCOM_TILEDK
+    if (gl_NumSubgroups != 1) {
+        return;
+    }
+#endif
 #ifdef MUL_MAT_ID
     const uint tile_idx = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
     if (tile_idx >= data_row_map[0]) {
@@ -258,21 +291,29 @@ void main() {
     const uint ik = gl_WorkGroupID.x / blocks_m;
 #endif
 
+#ifndef COOPMAT_QCOM_TILEDK
     const uint WNITER = (WM * WN) / (WARP * TM * TN * WMITER);
     const uint WSUBM = WM / WMITER;
     const uint WSUBN = WN / WNITER;
+#endif
 
 #ifdef COOPMAT
+#ifdef COOPMAT_QCOM_TILEDK
+    const uint warp_i = 0;
+#else
     const uint warp_i = gl_SubgroupID;
+#endif
 
     const uint tiw = gl_SubgroupInvocationID;
 
     const uint cms_per_row = WM / TM;
     const uint cms_per_col = WN / TN;
 
+#ifndef COOPMAT_QCOM_TILEDK
     const uint storestride = WARP / TM;
     const uint store_r = tiw % TM;
     const uint store_c = tiw / TM;
+#endif
 #else
     const uint warp_i = gl_LocalInvocationID.x / WARP;
 
@@ -285,6 +326,7 @@ void main() {
     const uint warp_r = warp_i % (BM / WM);
     const uint warp_c = warp_i / (BM / WM);
 
+#ifndef COOPMAT_QCOM_TILEDK
 #if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16) || defined(DATA_A_F8_E4M3)
     const uint LOAD_VEC_A_EFF = (ALIGNED != 0) ? LOAD_VEC_A : 1;
     const uint LOAD_VEC_BATCH_A = (ALIGNED != 0) ? 1 : 2;
@@ -305,6 +347,7 @@ void main() {
 
     const uint loadstride_a = gl_WorkGroupSize.x * LOAD_VEC_A_EFF * LOAD_VEC_BATCH_A / BK;
     const uint loadstride_b = gl_WorkGroupSize.x * LOAD_VEC_B_EFF * LOAD_VEC_BATCH_B / BK;
+#endif
 
 #ifndef MUL_MAT_ID
     do {
@@ -362,6 +405,13 @@ void main() {
     }
 #endif
 
+#ifdef COOPMAT_QCOM_TILEDK
+    const uint row_a = ir * BM + tiw;
+    const uint col_b = ic * BN + tiw;
+    uint pos_a = batch_idx_a * (p.batch_stride_a / QUANT_K) + row_a * (p.stride_a / QUANT_K) + start_k / QUANT_K;
+    uint pos_b = batch_idx * p.batch_stride_b + start_k * p.N + col_b * TILEK_U;
+    float16_t vec_a[BK / TK][TK];
+#else
     uint pos_a =
 #ifdef MUL_MAT_ID
         expert_idx * (p.batch_stride_a / LOAD_VEC_A_EFF) +
@@ -373,6 +423,7 @@ void main() {
     uint pos_b = 0;
 #else
     uint pos_b = (batch_idx * p.batch_stride_b + ic * BN * p.stride_b + start_k) / LOAD_VEC_B_EFF;
+#endif
 #endif
 
 #ifdef COOPMAT
@@ -399,6 +450,30 @@ void main() {
 #endif
 
     for (uint block = start_k; block < end_k; block += BK) {
+#ifdef COOPMAT_QCOM_TILEDK
+        if (row_a < p.M) {
+            const float16_t d = data_a_packed16[pos_a].d;
+            [[unroll]] for (uint i = 0; i < BK / 8; ++i) {
+                const uint qs = uint(data_a_packed16[pos_a].qs[2 * i]) | (uint(data_a_packed16[pos_a].qs[2 * i + 1]) << 16);
+                const f16vec4 lo = (f16vec4(unpack8(qs & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
+                const f16vec4 hi = (f16vec4(unpack8((qs >> 4) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
+                vec_a[0][4 * i + 0] = lo.x;
+                vec_a[0][4 * i + 1] = lo.y;
+                vec_a[0][4 * i + 2] = lo.z;
+                vec_a[0][4 * i + 3] = lo.w;
+                vec_a[1][4 * i + 0] = hi.x;
+                vec_a[1][4 * i + 1] = hi.y;
+                vec_a[1][4 * i + 2] = hi.z;
+                vec_a[1][4 * i + 3] = hi.w;
+            }
+        } else {
+            [[unroll]] for (uint i = 0; i < TK; ++i) {
+                vec_a[0][i] = float16_t(0.0f);
+                vec_a[1][i] = float16_t(0.0f);
+            }
+        }
+        ++pos_a;
+#else
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
         }
@@ -420,6 +495,7 @@ void main() {
 
         pos_a += BK / LOAD_VEC_A_EFF;
         pos_b += BK / LOAD_VEC_B_EFF;
+#endif
 
 #ifdef COOPMAT
 #ifdef MUL_MAT_ID
@@ -427,11 +503,30 @@ void main() {
 #endif
         [[unroll]] for (uint i = 0; i < BK; i += TK) {
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+#ifdef COOPMAT_QCOM_TILEDK
+                vectorToCoopmatQCOM(vec_a[i / TK], cache_a);
+#else
                 // Load from shared into cache
                 coopMatLoad(cache_a, buf_a, a_shmem_index(warp_r * WM + cm_row * TM, i / 2), a_shmem_stride(), gl_CooperativeMatrixLayoutRowMajor);
+#endif
 
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+#ifdef COOPMAT_QCOM_TILEDK
+                    float16_t vec_b[TK];
+                    if (col_b < p.N) {
+                        [[unroll]] for (uint k = 0; k < TK; ++k) {
+                            vec_b[k] = data_b[pos_b + k];
+                        }
+                    } else {
+                        [[unroll]] for (uint k = 0; k < TK; ++k) {
+                            vec_b[k] = float16_t(0.0f);
+                        }
+                    }
+                    pos_b += TK * p.N;
+                    vectorToCoopmatQCOM(vec_b, cache_b);
+#else
                     coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SHMEM_STRIDE + i / 2, SHMEM_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
 
                     sums[cm_col * cms_per_row + cm_row] = coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
                 }
@@ -476,10 +571,12 @@ void main() {
         }
 #endif
 
+#ifndef COOPMAT_QCOM_TILEDK
         barrier();
+#endif
     }
 
-#if defined(ACC_TYPE_MAX)
+#if defined(ACC_TYPE_MAX) && !defined(COOPMAT_QCOM_TILEDK)
 #ifdef COOPMAT
     [[unroll]] for (uint j = 0; j < cms_per_row * cms_per_col; j++) {
         [[unroll]] for (uint i = 0; i < sums[j].length(); ++i) {
@@ -549,6 +646,18 @@ void main() {
                 if (is_aligned && is_in_bounds) {
                     // Full coopMat is within bounds and stride_d is aligned with 16B
                     coopMatStore(cm_dtype, data_d, offsets + (dc + cm_col * TN) * p.stride_d + dr + cm_row * TM, p.stride_d, gl_CooperativeMatrixLayoutColumnMajor);
+#ifdef COOPMAT_QCOM_TILEDK
+                } else {
+                    float16_t vec_c[TN];
+                    coopmatToVectorQCOM(sums[0], vec_c);
+                    if (dr + tiw < p.M) {
+                        [[unroll]] for (uint col = 0; col < TN; ++col) {
+                            if (dc + col < p.N) {
+                                data_d[offsets + (dc + col) * p.stride_d + dr + tiw] = D_TYPE(vec_c[col]);
+                            }
+                        }
+                    }
+#else
                 } else if (is_in_bounds) {
                     // Full coopMat is within bounds, but stride_d is not aligned
                     coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
@@ -569,6 +678,7 @@ void main() {
                         }
                     }
                     controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+#endif
                 }
             }
         }
