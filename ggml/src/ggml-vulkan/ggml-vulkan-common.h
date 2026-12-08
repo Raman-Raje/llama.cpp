@@ -10,6 +10,7 @@ extern ggml_backend_buffer_type_i ggml_backend_vk_buffer_type_interface;
 extern bool vk_memory_logger_enabled;
 extern bool vk_perf_logger_enabled;
 extern bool vk_perf_logger_concurrent;
+extern bool vk_perf_logger_shader;
 extern bool vk_enable_sync_logger;
 extern uint32_t vk_perf_logger_frequency;
 extern std::string vk_pipeline_stats_filter;
@@ -341,9 +342,22 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
                                 0,
                                 { descriptor_set },
                                 {});
+    const bool shader_ts = vk_perf_logger_shader && ctx->shader_cur_node != nullptr;
+    const bool shader_ts_fits = shader_ts && ctx->shader_query_idx + 2 <= ctx->shader_num_queries;
+    if (shader_ts_fits) {
+        // drain prior work so the begin timestamp marks when this dispatch can start
+        ggml_vk_sync_buffers(ctx, subctx);
+        subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->shader_query_pool, ctx->shader_query_idx++);
+    }
     {
         ggml_vk_debug_label dbg(subctx, pipeline->name, wg0, wg1, wg2);
         subctx->s->buffer->buf.dispatch(wg0, wg1, wg2);
+    }
+    if (shader_ts_fits) {
+        subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->shader_query_pool, ctx->shader_query_idx++);
+        ctx->shader_records.push_back({ ctx->shader_cur_node, ctx->shader_cur_fusion, pipeline->name, { wg0, wg1, wg2 } });
+    } else if (shader_ts) {
+        ctx->shader_overflow++;
     }
 }
 

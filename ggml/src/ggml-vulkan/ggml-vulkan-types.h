@@ -1314,8 +1314,17 @@ class vk_perf_logger {
         timings[name].push_back(time);
     }
 
+    void log_shader_timing(const ggml_tensor * node, const char * fusion_name, const std::string & pipeline_name, const uint32_t wg[3], uint64_t time) {
+        uint64_t n_flops;
+        std::string op = get_node_fusion_name(node, fusion_name, &n_flops);
+        std::string shader = pipeline_name + " wg=(" + std::to_string(wg[0]) + "," + std::to_string(wg[1]) + "," + std::to_string(wg[2]) + ")";
+        shader_timings[op][shader].push_back(time);
+    }
+
   private:
     vk_device device;
+    // op name -> shader (pipeline + workgroups) -> per-dispatch times
+    std::map<std::string, std::map<std::string, std::vector<uint64_t>>> shader_timings;
     std::map<std::string, std::vector<uint64_t>> timings;
     std::map<std::string, std::vector<uint64_t>> flops;
     uint32_t print_count {};
@@ -1400,6 +1409,22 @@ struct ggml_backend_vk_context {
     std::vector<int> query_node_idx;
     int32_t num_queries {};
     int32_t query_idx {};
+
+    // for GGML_VK_PERF_LOGGER_SHADER: a begin/end timestamp pair around every dispatch
+    struct shader_record {
+        const ggml_tensor * node;
+        const char * fusion_name;
+        std::string pipeline_name;
+        uint32_t wg[3];
+    };
+    vk::QueryPool shader_query_pool;
+    uint32_t shader_num_queries {};
+    uint32_t shader_query_idx {};
+    uint32_t shader_overflow {};
+    std::vector<shader_record> shader_records;
+    // node being recorded; dispatches outside graph_compute are not timed
+    const ggml_tensor * shader_cur_node {};
+    const char * shader_cur_fusion {};
 };
 
 struct ggml_backend_vk_buffer_context {

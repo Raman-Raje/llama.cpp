@@ -6146,6 +6146,9 @@ void ggml_vk_instance_init() {
 
     vk_perf_logger_enabled = getenv("GGML_VK_PERF_LOGGER") != nullptr;
     vk_perf_logger_concurrent = getenv("GGML_VK_PERF_LOGGER_CONCURRENT") != nullptr;
+    vk_perf_logger_shader = getenv("GGML_VK_PERF_LOGGER_SHADER") != nullptr;
+    // shader timing reuses the perf logger's submit/wait and printing
+    vk_perf_logger_enabled = vk_perf_logger_enabled || vk_perf_logger_shader;
     vk_enable_sync_logger = getenv("GGML_VK_SYNC_LOGGER") != nullptr;
     vk_memory_logger_enabled = getenv("GGML_VK_MEMORY_LOGGER") != nullptr;
     vk_instance.allreduce_disabled = getenv("GGML_VK_DISABLE_ALLREDUCE") != nullptr;
@@ -14820,6 +14823,9 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     if (vk_perf_logger_enabled) {
         ctx->perf_logger->print_timings(true);
     }
+    if (ctx->shader_query_pool) {
+        ctx->device->device.destroyQueryPool(ctx->shader_query_pool);
+    }
 }
 
 int ggml_vk_get_device_count() {
@@ -16236,6 +16242,29 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         std::fill(ctx->query_nodes.begin(), ctx->query_nodes.end(), nullptr);
         std::fill(ctx->query_node_idx.begin(), ctx->query_node_idx.end(), 0);
 
+        if (vk_perf_logger_shader) {
+            // a node can issue several dispatches; grow the pool to what the last graph needed if it overflowed.
+            // Keep it tight: some drivers (MoltenVK) return zeros for very large timestamp pools.
+            uint32_t want = std::max<uint32_t>(ctx->shader_num_queries, 4 * (cgraph->n_nodes + 1));
+            if (ctx->shader_overflow) {
+                want = std::max<uint32_t>(want, ctx->shader_query_idx + 2 * ctx->shader_overflow);
+            }
+            if (want > ctx->shader_num_queries) {
+                if (ctx->shader_query_pool) {
+                    ctx->device->device.destroyQueryPool(ctx->shader_query_pool);
+                }
+                vk::QueryPoolCreateInfo shader_query_info;
+                shader_query_info.queryType = vk::QueryType::eTimestamp;
+                shader_query_info.queryCount = want;
+                ctx->shader_query_pool = ctx->device->device.createQueryPool(shader_query_info);
+                ctx->shader_num_queries = want;
+            }
+            ctx->device->device.resetQueryPool(ctx->shader_query_pool, 0, ctx->shader_num_queries);
+            ctx->shader_query_idx = 0;
+            ctx->shader_overflow = 0;
+            ctx->shader_records.clear();
+        }
+
         GGML_ASSERT(ctx->compute_ctx.expired());
         compute_ctx = ggml_vk_get_compute_ctx(ctx);
         ctx->query_idx = 0;
@@ -16594,7 +16623,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
 
+        if (vk_perf_logger_shader) {
+            ctx->shader_cur_node = cgraph->nodes[i];
+            ctx->shader_cur_fusion = fusion_string;
+        }
         bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
+        ctx->shader_cur_node = nullptr;
 
         if (vk_perf_logger_enabled && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -16679,6 +16713,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 }
                 prev_node_idx = cur_node_idx;
                 ctx->perf_logger->log_timing(nodes, names, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
+            }
+        }
+        if (vk_perf_logger_shader && ctx->shader_query_idx > 0) {
+            std::vector<uint64_t> shader_ts(ctx->shader_query_idx);
+            VK_CHECK(ctx->device->device.getQueryPoolResults(ctx->shader_query_pool, 0, ctx->shader_query_idx, shader_ts.size()*sizeof(uint64_t), shader_ts.data(), sizeof(uint64_t), vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait), "get shader timestamp results", ctx->device);
+            for (size_t r = 0; r < ctx->shader_records.size(); r++) {
+                const auto & rec = ctx->shader_records[r];
+                ctx->perf_logger->log_shader_timing(rec.node, rec.fusion_name, rec.pipeline_name, rec.wg, uint64_t((shader_ts[2*r + 1] - shader_ts[2*r]) * ctx->device->properties.limits.timestampPeriod));
+            }
+            if (ctx->shader_overflow) {
+                std::cerr << "ggml_vulkan: shader perf logger dropped " << ctx->shader_overflow << " dispatches (query pool full), it grows for the next graph" << std::endl;
             }
         }
         ctx->perf_logger->print_timings();
@@ -18546,8 +18591,46 @@ void vk_perf_logger::print_timings(bool force) {
         std::cerr << "Total time: " << total_all_op_times / 1000.0 << " us." << std::endl;
     }
 
+    if (!shader_timings.empty()) {
+        // Each op, then every shader it dispatched. "node" is the op-level time from above
+        // for comparison; it also covers barriers and gaps, so shader sum <= node.
+        // Note: shader timing adds a barrier before every dispatch, so concurrent nodes are serialized.
+        uint64_t total_all_shader_times = 0;
+        std::cerr << "----------------\nVulkan Shader Timings:" << std::endl;
+        for (const auto & op : shader_timings) {
+            uint64_t op_shader_time = 0;
+            for (const auto & sh : op.second) {
+                for (uint64_t t : sh.second) {
+                    op_shader_time += t;
+                }
+            }
+            std::cerr << op.first << ": shader sum = " << op_shader_time / 1000.0 << " us";
+            // in concurrent mode op-level timings are keyed by groups of nodes, so there is nothing to compare
+            auto it = vk_perf_logger_concurrent ? timings.end() : timings.find(op.first);
+            if (it != timings.end()) {
+                uint64_t node_time = 0;
+                for (uint64_t t : it->second) {
+                    node_time += t;
+                }
+                std::cerr << ", node = " << node_time / 1000.0 << " us (" << it->second.size() << " nodes)";
+            }
+            std::cerr << std::endl;
+            for (const auto & sh : op.second) {
+                uint64_t sh_time = 0;
+                for (uint64_t t : sh.second) {
+                    sh_time += t;
+                }
+                std::cerr << "    " << sh.first << ": " << sh.second.size() << " x " << (sh_time / sh.second.size() / 1000.0)
+                          << " us = " << sh_time / 1000.0 << " us" << std::endl;
+            }
+            total_all_shader_times += op_shader_time;
+        }
+        std::cerr << "Total shader time: " << total_all_shader_times / 1000.0 << " us." << std::endl;
+    }
+
     timings.clear();
     flops.clear();
+    shader_timings.clear();
 }
 
 std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const char *fusion_name, uint64_t *n_flops) {
