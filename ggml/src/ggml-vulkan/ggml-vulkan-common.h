@@ -10,6 +10,7 @@ extern ggml_backend_buffer_type_i ggml_backend_vk_buffer_type_interface;
 extern bool vk_memory_logger_enabled;
 extern bool vk_perf_logger_enabled;
 extern bool vk_perf_logger_concurrent;
+extern bool vk_shader_timings_enabled;
 extern bool vk_enable_sync_logger;
 extern uint32_t vk_perf_logger_frequency;
 extern std::string vk_pipeline_stats_filter;
@@ -283,6 +284,8 @@ void ggml_vk_print_device_lost_info(const vk_device& device);
 size_t ggml_vk_tensor_buffer_offset(const ggml_backend_vk_context * ctx, const ggml_tensor * t);
 size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t type_size);
 uint32_t ggml_vk_concat_unit_size(ggml_type type);
+int32_t ggml_vk_shader_timing_begin(ggml_backend_vk_context * ctx, vk_context & subctx, const vk_pipeline & pipeline, std::array<uint32_t, 3> elements, std::array<uint32_t, 3> workgroups);
+void ggml_vk_shader_timing_end(ggml_backend_vk_context * ctx, vk_context & subctx, int32_t record_idx);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
 template <typename T>
@@ -343,7 +346,8 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
                                 {});
     {
         ggml_vk_debug_label dbg(subctx, pipeline->name, wg0, wg1, wg2);
+        const int32_t shader_timing_idx = ggml_vk_shader_timing_begin(ctx, subctx, pipeline, elements, { wg0, wg1, wg2 });
         subctx->s->buffer->buf.dispatch(wg0, wg1, wg2);
+        ggml_vk_shader_timing_end(ctx, subctx, shader_timing_idx);
     }
 }
-

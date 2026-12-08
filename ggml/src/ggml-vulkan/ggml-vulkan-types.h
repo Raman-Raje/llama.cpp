@@ -729,6 +729,7 @@ struct vk_device_struct {
 
     vk::PhysicalDevice physical_device;
     vk::PhysicalDeviceProperties properties;
+    uint32_t timestamp_valid_bits {};
     std::string name;
     uint64_t max_memory_allocation_size;
     uint64_t max_buffer_size;
@@ -1321,6 +1322,23 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+class vk_shader_perf_logger {
+  public:
+    void log_timing(const std::string & name, uint64_t time);
+    void print_timings(bool force = false);
+
+  private:
+    std::map<std::string, std::vector<uint64_t>> timings;
+    uint32_t print_count {};
+};
+
+struct vk_shader_timing_record {
+    std::string name;
+    uint32_t query_pool_idx;
+    uint32_t query_start;
+    uint32_t query_end;
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -1400,6 +1418,16 @@ struct ggml_backend_vk_context {
     std::vector<int> query_node_idx;
     int32_t num_queries {};
     int32_t query_idx {};
+
+    // for GGML_VK_SHADER_TIMINGS
+    std::unique_ptr<vk_shader_perf_logger> shader_perf_logger;
+    std::vector<vk::QueryPool> shader_query_pools;
+    std::vector<uint32_t> shader_query_counts;
+    std::vector<vk_shader_timing_record> shader_timing_records;
+    const ggml_tensor * shader_timing_node {};
+    std::string shader_timing_op;
+    uint32_t shader_query_pool_idx {};
+    uint32_t shader_query_idx {};
 };
 
 struct ggml_backend_vk_buffer_context {

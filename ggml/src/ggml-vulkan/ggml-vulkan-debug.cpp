@@ -6,6 +6,8 @@ bool vk_perf_logger_enabled = false;
 
 bool vk_perf_logger_concurrent = false;
 
+bool vk_shader_timings_enabled = false;
+
 bool vk_enable_sync_logger = false;
 
 uint32_t vk_perf_logger_frequency = 1;
