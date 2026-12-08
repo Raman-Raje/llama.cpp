@@ -729,6 +729,7 @@ struct vk_device_struct {
 
     vk::PhysicalDevice physical_device;
     vk::PhysicalDeviceProperties properties;
+    uint32_t timestamp_valid_bits {};
     std::string name;
     uint64_t max_memory_allocation_size;
     uint64_t max_buffer_size;
@@ -1316,15 +1317,15 @@ class vk_perf_logger {
 
     void log_shader_timing(const ggml_tensor * node, const char * fusion_name, const std::string & pipeline_name, const uint32_t wg[3], uint64_t time) {
         uint64_t n_flops;
-        std::string op = get_node_fusion_name(node, fusion_name, &n_flops);
-        std::string shader = pipeline_name + " wg=(" + std::to_string(wg[0]) + "," + std::to_string(wg[1]) + "," + std::to_string(wg[2]) + ")";
-        shader_timings[op][shader].push_back(time);
+        std::string key = pipeline_name + " | " + get_node_fusion_name(node, fusion_name, &n_flops) +
+                          " | wg=(" + std::to_string(wg[0]) + "," + std::to_string(wg[1]) + "," + std::to_string(wg[2]) + ")";
+        shader_timings[key].push_back(time);
     }
 
   private:
     vk_device device;
-    // op name -> shader (pipeline + workgroups) -> per-dispatch times
-    std::map<std::string, std::map<std::string, std::vector<uint64_t>>> shader_timings;
+    // "shader | op with its params | workgroups" -> per-dispatch times
+    std::map<std::string, std::vector<uint64_t>> shader_timings;
     std::map<std::string, std::vector<uint64_t>> timings;
     std::map<std::string, std::vector<uint64_t>> flops;
     uint32_t print_count {};
@@ -1417,10 +1418,9 @@ struct ggml_backend_vk_context {
         std::string pipeline_name;
         uint32_t wg[3];
     };
-    vk::QueryPool shader_query_pool;
-    uint32_t shader_num_queries {};
-    uint32_t shader_query_idx {};
-    uint32_t shader_overflow {};
+    // fixed-size pools chained as needed: some drivers (MoltenVK) return zeros for very large pools
+    std::vector<vk::QueryPool> shader_query_pools;
+    uint32_t shader_query_idx {}; // queries used this graph, across all pools
     std::vector<shader_record> shader_records;
     // node being recorded; dispatches outside graph_compute are not timed
     const ggml_tensor * shader_cur_node {};

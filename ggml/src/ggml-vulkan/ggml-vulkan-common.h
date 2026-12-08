@@ -284,6 +284,7 @@ void ggml_vk_print_device_lost_info(const vk_device& device);
 size_t ggml_vk_tensor_buffer_offset(const ggml_backend_vk_context * ctx, const ggml_tensor * t);
 size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t type_size);
 uint32_t ggml_vk_concat_unit_size(ggml_type type);
+vk::QueryPool ggml_vk_shader_query_pair(ggml_backend_vk_context * ctx, uint32_t & slot);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
 template <typename T>
@@ -343,21 +344,21 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
                                 { descriptor_set },
                                 {});
     const bool shader_ts = vk_perf_logger_shader && ctx->shader_cur_node != nullptr;
-    const bool shader_ts_fits = shader_ts && ctx->shader_query_idx + 2 <= ctx->shader_num_queries;
-    if (shader_ts_fits) {
+    vk::QueryPool shader_pool;
+    uint32_t shader_slot = 0;
+    if (shader_ts) {
+        shader_pool = ggml_vk_shader_query_pair(ctx, shader_slot);
         // drain prior work so the begin timestamp marks when this dispatch can start
         ggml_vk_sync_buffers(ctx, subctx);
-        subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->shader_query_pool, ctx->shader_query_idx++);
+        subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, shader_pool, shader_slot);
     }
     {
         ggml_vk_debug_label dbg(subctx, pipeline->name, wg0, wg1, wg2);
         subctx->s->buffer->buf.dispatch(wg0, wg1, wg2);
     }
-    if (shader_ts_fits) {
-        subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->shader_query_pool, ctx->shader_query_idx++);
+    if (shader_ts) {
+        subctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, shader_pool, shader_slot + 1);
         ctx->shader_records.push_back({ ctx->shader_cur_node, ctx->shader_cur_fusion, pipeline->name, { wg0, wg1, wg2 } });
-    } else if (shader_ts) {
-        ctx->shader_overflow++;
     }
 }
 
