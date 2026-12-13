@@ -1,3 +1,4 @@
+#ifndef TILEDK
 // k_pair is the K coordinate measured in FLOAT_TYPEV2 elements.
 uint a_shmem_index(uint m, uint k_pair) {
     if (APPLY_SLM_A_RESHAPE) {
@@ -16,8 +17,9 @@ uint a_shmem_stride() {
 void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
     buf_a[a_shmem_index(m, k_pair)] = value;
 }
+#endif
 
-void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
+void load_a(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 #if LOAD_VEC_A == 8
     if (ALIGNED != 0) {
@@ -367,16 +369,25 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             }
 #else
     if (MmTypeA == GGML_TYPE_Q4_0) {
+#ifdef TILEDK
+        const uint ib = pos_a / 4;
+        const uint iqs = row;
+#else
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
-        const uint k_pair = row * mm_load_vec_a() / 4;
-
         const uint ib = idx / 4;
         const uint iqs = idx & 0x03;
-
-        const float d = float(a_q4_0_p16.data[ib].d);
+#endif
+        const uint k_pair = row * mm_load_vec_a() / 4;
         const uint vui = uint(a_q4_0_p16.data[ib].qs[2*iqs]) | (uint(a_q4_0_p16.data[ib].qs[2*iqs + 1]) << 16);
+#ifdef TILEDK
+        const float16_t d = a_q4_0_p16.data[ib].d;
+        const f16vec4 v0 = (f16vec4(unpack8(vui & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
+        const f16vec4 v1 = (f16vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
+#else
+        const float d = float(a_q4_0_p16.data[ib].d);
         const vec4 v0 = (vec4(unpack8(vui & 0x0F0F0F0F)) - 8.0f) * d;
         const vec4 v1 = (vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - 8.0f) * d;
+#endif
 
         store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
         store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
@@ -656,6 +667,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 #endif
 }
 
+#ifndef TILEDK
 #if !defined(MUL_MAT_ID)
 void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint idx_n, const uint block, const uint end_k) {
 #if LOAD_VEC_B == 8
@@ -741,3 +753,4 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
     }
 }
 #endif
+#endif // TILEDK
