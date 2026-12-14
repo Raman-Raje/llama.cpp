@@ -36,17 +36,6 @@ typedef struct VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV {
 } VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV;
 #endif
 
-#ifndef VK_QCOM_cooperative_matrix_conversion
-#define VK_QCOM_cooperative_matrix_conversion 1
-#define VK_QCOM_COOPERATIVE_MATRIX_CONVERSION_EXTENSION_NAME "VK_QCOM_cooperative_matrix_conversion"
-#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_CONVERSION_FEATURES_QCOM ((VkStructureType)1000172000)
-typedef struct VkPhysicalDeviceCooperativeMatrixConversionFeaturesQCOM {
-    VkStructureType    sType;
-    void*              pNext;
-    VkBool32           cooperativeMatrixConversion;
-} VkPhysicalDeviceCooperativeMatrixConversionFeaturesQCOM;
-#endif
-
 #ifndef VK_EXT_cooperative_matrix_maintenance1
 #define VK_EXT_cooperative_matrix_maintenance1 1
 #define VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME "VK_EXT_cooperative_matrix_maintenance1"
@@ -871,7 +860,7 @@ struct vk_device_struct {
     vk::DescriptorSetLayout dsl;
 
     std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> pipeline_matmul;
-    vk_pipeline pipeline_matmul_tiledk_q4_0;
+    vk_pipeline pipeline_matmul_tiledk_f16[GGML_TYPE_COUNT];
     matmul_tile_selector_t matmul_tile_selector;
     matmul_tile_selector_t matmul_id_tile_selector;
 
