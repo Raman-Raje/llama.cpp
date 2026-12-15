@@ -320,7 +320,7 @@ static void ggml_vk_comm_sfd_enable_submit_thread(const vk_device & dev) {
     const vk::Fence     fence = dev->device.createFence({});
     const uint64_t      one   = 1;
     vk::TimelineSemaphoreSubmitInfo tsi{ 1, &one, 0, nullptr };
-    const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
+    const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eComputeShader;
     vk::SubmitInfo si{ 1, &sem, &stage, 0, nullptr, 0, nullptr };
     si.setPNext(&tsi);
     dev->compute_queue->handle->submit(si, fence);
