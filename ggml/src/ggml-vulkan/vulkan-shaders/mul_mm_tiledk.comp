@@ -13,12 +13,34 @@
 
 #include "types.glsl"
 #include "tiledk_layout.glsl"
+#include "ggml_type_ids.glsl"
 
 #define TILES_PER_BLOCK (QUANT_K / TILEK)
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-layout(binding = 0) readonly  buffer A_PACKED16 { A_TYPE_PACKED16 data_a_packed16[]; };
+// Unpacked struct aliases
+layout (binding = 0) readonly buffer BUF_Q1_0     { block_q1_0 data[];     } a_q1_0;
+layout (binding = 0) readonly buffer BUF_Q2_0     { block_q2_0 data[];     } a_q2_0;
+layout (binding = 0) readonly buffer BUF_Q2_K     { block_q2_K data[];     } a_q2_k;
+layout (binding = 0) readonly buffer BUF_Q3_K     { block_q3_K data[];     } a_q3_k;
+layout (binding = 0) readonly buffer BUF_Q4_K     { block_q4_K data[];     } a_q4_k;
+layout (binding = 0) readonly buffer BUF_Q5_K     { block_q5_K data[];     } a_q5_k;
+layout (binding = 0) readonly buffer BUF_Q6_K     { block_q6_K data[];     } a_q6_k;
+layout (binding = 0) readonly buffer BUF_TQ1_0    { block_tq1_0 data[];    } a_tq1_0;
+layout (binding = 0) readonly buffer BUF_TQ2_0    { block_tq2_0 data[];    } a_tq2_0;
+// Packed16 aliases
+layout (binding = 0) readonly buffer BUF_Q4_0_P16   { block_q4_0_packed16 data[];   } a_q4_0_p16;
+layout (binding = 0) readonly buffer BUF_Q5_0_P16   { block_q5_0_packed16 data[];   } a_q5_0_p16;
+layout (binding = 0) readonly buffer BUF_Q8_0_P16   { block_q8_0_packed16 data[];   } a_q8_0_p16;
+layout (binding = 0) readonly buffer BUF_Q3_K_P16   { block_q3_K_packed16 data[];   } a_q3_k_p16;
+layout (binding = 0) readonly buffer BUF_Q6_K_P16   { block_q6_K_packed16 data[];   } a_q6_k_p16;
+// Packed32 aliases
+layout (binding = 0) readonly buffer BUF_Q4_1_P32   { block_q4_1_packed32 data[];   } a_q4_1_p32;
+layout (binding = 0) readonly buffer BUF_Q5_1_P32   { block_q5_1_packed32 data[];   } a_q5_1_p32;
+layout (binding = 0) readonly buffer BUF_Q2_K_P32   { block_q2_K_packed32 data[];   } a_q2_k_p32;
+layout (binding = 0) readonly buffer BUF_Q4_K_P32   { block_q4_K_packed32 data[];   } a_q4_k_p32;
+layout (binding = 0) readonly buffer BUF_Q5_K_P32   { block_q5_K_packed32 data[];   } a_q5_k_p32;
 layout(binding = 1) readonly  buffer B          { float16_t data_b[]; };
 layout(binding = 2) writeonly buffer D          { float data_d[]; };
 
@@ -58,6 +80,16 @@ layout(constant_id = 9)  const uint TK = 16;
 layout(constant_id = 10) const uint WARP = 64;
 layout(constant_id = 11) const bool ALIGNED = true;
 
+const uint MmTypeA = GGML_TYPE_Q4_0;
+
+uint mm_load_vec_a() {
+    return 8u;
+}
+
+float16_t a_row[QUANT_K];
+
+#include "mul_mm_funcs.glsl"
+
 void main() {
     if (BM != TM || BN != TN || TK != TILEK || gl_NumSubgroups != 1) {
         return;
@@ -83,7 +115,7 @@ void main() {
     const uint start_k = ik * p.k_split;
     const uint end_k = min(p.K, (ik + 1) * p.k_split);
 
-    uint ib = (batch_idx_a * p.batch_stride_a + (ir * BM + lane) * p.stride_a + start_k) / QUANT_K;
+    uint pos_a = (batch_idx_a * p.batch_stride_a + ir * BM * p.stride_a + start_k) / mm_load_vec_a();
     uint pos_b = batch_idx * p.batch_stride_b + start_k * p.N + (ic * BN + lane) * TILEK;
 
     coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> matA;
@@ -91,29 +123,24 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> matC =
         coopmat<float16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
 
-    float16_t vecA[QUANT_K];
     float16_t vecA_tile[TK];
     float16_t vecB[TK];
 
     for (uint k = start_k; k < end_k; k += QUANT_K) {
-        const float16_t d = data_a_packed16[ib].d;
-        [[unroll]] for (uint i = 0; i < QUANT_K / 8; i++) {
-            const uint vui = uint(data_a_packed16[ib].qs[2 * i]) | (uint(data_a_packed16[ib].qs[2 * i + 1]) << 16);
-            const f16vec4 v0 = (f16vec4(unpack8((vui >> 0) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
-            const f16vec4 v1 = (f16vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
-            vecA[4 * i + 0]  = v0.x;
-            vecA[4 * i + 1]  = v0.y;
-            vecA[4 * i + 2]  = v0.z;
-            vecA[4 * i + 3]  = v0.w;
-            vecA[4 * i + 16] = v1.x;
-            vecA[4 * i + 17] = v1.y;
-            vecA[4 * i + 18] = v1.z;
-            vecA[4 * i + 19] = v1.w;
+        const uint row_a = ir * BM + lane;
+        if (row_a < p.M) {
+            [[unroll]] for (uint slice = 0; slice < QUANT_K / mm_load_vec_a(); ++slice) {
+                load_a(pos_a, slice, lane, row_a, k, end_k);
+            }
+        } else {
+            [[unroll]] for (uint i = 0; i < QUANT_K; ++i) {
+                a_row[i] = float16_t(0.0f);
+            }
         }
-        ib += 1;
+        pos_a += QUANT_K / mm_load_vec_a();
 
         [[unroll]] for (uint t = 0; t < TILES_PER_BLOCK; t++) {
-            extractSubArrayQCOM(vecA, t * TILEK, vecA_tile);
+            extractSubArrayQCOM(a_row, t * TILEK, vecA_tile);
 
             [[unroll]] for (uint kk = 0; kk < TK; kk++) {
                 vecB[kk] = data_b[pos_b + kk];

@@ -723,7 +723,7 @@ void process_shaders() {
     }
 
 #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
-    string_to_spv("matmul_q4_0_f16_tiledk", "mul_mm_tiledk.comp", {{"DATA_A_Q4_0", "1"}}, true, true, false, true);
+    string_to_spv("matmul_q4_0_f16_tiledk", "mul_mm_tiledk.comp", {{"DATA_A_Q4_0", "1"}, {"COOPMAT_QCOM_TILEDK", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV2", "f16vec2"}}, true, true, false, true);
 #endif
 
     for (const bool& fp16 : {false, true}) {
