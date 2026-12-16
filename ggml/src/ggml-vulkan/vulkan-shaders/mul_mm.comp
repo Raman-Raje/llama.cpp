@@ -37,7 +37,13 @@
 
 #ifdef MULMAT_QUANT
 #include "ggml_type_ids.glsl"
+#ifdef MM_TYPE_A
+// TiledK builds one shader per A type so that the dequant chain, the A load stride
+// and the A row indices all fold to constants.
+const uint MmTypeA = MM_TYPE_A;
+#else
 layout (constant_id = 12) const uint MmTypeA = 0;
+#endif
 #endif
 
 #include "types.glsl"
@@ -57,6 +63,10 @@ layout (constant_id = 11) const uint ALIGNED = 0;
 
 #ifdef MULMAT_QUANT
 
+#ifdef MM_LOAD_VEC_A
+// A literal keeps the A load loops unrolled and the private A row constant indexed.
+#define mm_load_vec_a() MM_LOAD_VEC_A
+#else
 uint mm_load_vec_a() {
     switch (MmTypeA) {
     case GGML_TYPE_Q1_0:
@@ -75,6 +85,7 @@ uint mm_load_vec_a() {
         return 2u;
     }
 }
+#endif
 #endif
 
 #if !defined(TO_FLOAT_TYPE)
@@ -188,12 +199,26 @@ layout (constant_id = 5) const uint WN = 32;
 layout (constant_id = 6) const uint WMITER = 2;
 layout (constant_id = 7) const uint TM = 4;
 layout (constant_id = 8) const uint TN = 2;
+#ifdef COOPMAT_QCOM_TILEDK
+// Must match TILEK in tiledk_layout.glsl. A literal lets the K loop unroll, so the
+// per strip A load and extractSubArrayQCOM see constant offsets.
+#ifndef TILEK
+#define TILEK 16
+#endif
+#define TK TILEK
+#else
 layout (constant_id = 9) const uint TK = 1;  // Only needed for coopmat
+#endif
 layout (constant_id = 10) const uint WARP = 32;
 
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 #define BK 32
 #define BK_STEP 4
+#elif defined(COOPMAT_QCOM_TILEDK)
+// Fixed when the TiledK pipeline is created; a literal lets A_ROW_LEN be compared
+// against it by the preprocessor.
+#define BK 32
+#define BK_STEP 2
 #else
 layout (constant_id = 3) const uint BK = 16;  // Assumed to be 32 if working with a quant
 #define BK_STEP 2
@@ -218,7 +243,15 @@ layout(constant_id = 15) const bool stream_k = false;
 
 #ifdef COOPMAT_QCOM_TILEDK
 #include "tiledk_layout.glsl"
-FLOAT_TYPE a_row[BK];
+// Span of K that one pass of the A load writes. Most types dequantize contiguous K,
+// so the row only has to hold the TK wide strip the next coopmat step consumes;
+// nibble packed blocks (q4_0, q4_1, q5_0, q5_1) split a block across both halves of
+// the tile and need the full BK. Keeping the row as short as the type allows stops it
+// from spilling, which extractSubArrayQCOM requires.
+#ifndef A_ROW_LEN
+#define A_ROW_LEN BK
+#endif
+FLOAT_TYPE a_row[A_ROW_LEN];
 #else
 shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
 shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
@@ -238,6 +271,11 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 #endif
 
 void main() {
+#ifdef COOPMAT_QCOM_TILEDK
+    if (BM != TM || BN != TN || TK != TILEK_U || gl_NumSubgroups != 1) {
+        return;
+    }
+#endif
 #ifdef MUL_MAT_ID
     const uint tile_idx = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
     if (tile_idx >= data_row_map[0]) {
@@ -378,7 +416,12 @@ void main() {
         batch_idx_a * (p.batch_stride_a / LOAD_VEC_A_EFF) +
 #endif
         (ir * BM * p.stride_a + start_k) / LOAD_VEC_A_EFF;
-#ifdef MUL_MAT_ID
+#ifdef COOPMAT_QCOM_TILEDK
+    const uint row_a = ir * BM + tiw;
+    // Clamp the column once; the store drops the lanes past p.N.
+    const uint col_b = min(ic * BN + tiw, p.N - 1);
+    const uint pos_b = batch_idx * p.batch_stride_b;
+#elif defined(MUL_MAT_ID)
     uint pos_b = 0;
 #else
     uint pos_b = (batch_idx * p.batch_stride_b + ic * BN * p.stride_b + start_k) / LOAD_VEC_B_EFF;
@@ -409,9 +452,8 @@ void main() {
 
     for (uint block = start_k; block < end_k; block += BK) {
 #ifdef COOPMAT_QCOM_TILEDK
-        const uint row_a = ir * BM + tiw;
-        const uint col_b = ic * BN + tiw;
-
+#if A_ROW_LEN == BK
+        // This type needs the whole tile resident at once, so load it up front.
         if (row_a < p.M) {
             [[unroll]] for (uint slice = 0; slice < BK / LOAD_VEC_A_EFF; ++slice) {
                 load_a(pos_a, slice, tiw, row_a, block, end_k);
@@ -421,6 +463,7 @@ void main() {
                 a_row[i] = FLOAT_TYPE(0.0f);
             }
         }
+#endif
 #else
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
@@ -441,9 +484,9 @@ void main() {
 
         barrier();
 
+        pos_a += BK / LOAD_VEC_A_EFF;
         pos_b += BK / LOAD_VEC_B_EFF;
 #endif
-        pos_a += BK / LOAD_VEC_A_EFF;
 
 #ifdef COOPMAT
 #ifdef MUL_MAT_ID
@@ -453,7 +496,21 @@ void main() {
             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
 #ifdef COOPMAT_QCOM_TILEDK
                 FLOAT_TYPE vec_a[TK];
+#if A_ROW_LEN == BK
                 extractSubArrayQCOM(a_row, i, vec_a);
+#else
+                // Dequantize straight into the strip this step consumes.
+                if (row_a < p.M) {
+                    [[unroll]] for (uint slice = 0; slice < A_ROW_LEN / LOAD_VEC_A_EFF; ++slice) {
+                        load_a(pos_a + i / LOAD_VEC_A_EFF, slice, tiw, row_a, block + i, end_k);
+                    }
+                } else {
+                    [[unroll]] for (uint z = 0; z < A_ROW_LEN; ++z) {
+                        a_row[z] = FLOAT_TYPE(0.0f);
+                    }
+                }
+                extractSubArrayQCOM(a_row, 0, vec_a);
+#endif
                 vectorToCoopmatQCOM(vec_a, cache_a);
 #else
                 // Load from shared into cache
@@ -463,9 +520,9 @@ void main() {
                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
 #ifdef COOPMAT_QCOM_TILEDK
                     FLOAT_TYPE vec_b[TK];
-                    const uint b_base = batch_idx * p.batch_stride_b + (block + i) * p.N + col_b * TILEK_U;
+                    const uint b_base = pos_b + tiledk_first_idx(col_b, block + i, p.N);
                     [[unroll]] for (uint kk = 0; kk < TK; ++kk) {
-                        vec_b[kk] = col_b < p.N ? data_b_scalar[b_base + kk] : FLOAT_TYPE(0.0f);
+                        vec_b[kk] = data_b_scalar[b_base + kk];
                     }
                     vectorToCoopmatQCOM(vec_b, cache_b);
 #else
@@ -515,7 +572,9 @@ void main() {
         }
 #endif
 
-#ifndef COOPMAT_QCOM_TILEDK
+#ifdef COOPMAT_QCOM_TILEDK
+        pos_a += BK / LOAD_VEC_A_EFF;
+#else
         barrier();
 #endif
     }

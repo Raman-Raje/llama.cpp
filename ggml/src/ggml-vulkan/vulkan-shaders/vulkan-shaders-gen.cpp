@@ -251,6 +251,30 @@ bool is_lut_quant(const std::string& type_name) {
     return is_iq_quant(type_name) || type_name == "mxfp4" || type_name == "nvfp4";
 }
 
+// Mirrors mm_load_vec_a() in mul_mm.comp, for the TiledK shaders that know their A
+// type at compile time and use a literal instead of the switch.
+uint32_t mm_load_vec_a(const std::string& type_name) {
+    if (type_name == "q1_0" || type_name == "q4_0" || type_name == "q4_1" || type_name == "q5_1") {
+        return 8;
+    }
+    if (type_name == "q2_0" || type_name == "q5_0" || type_name == "q8_0" ||
+        type_name == "q2_k" || type_name == "q4_k" || type_name == "q5_k") {
+        return 4;
+    }
+    return 2;
+}
+
+// Span of K that one pass of load_a() writes, for the TiledK shader's private A row.
+// These types dequantize the two nibbles of a byte 16 values apart, so a pass covers
+// the whole K tile; everything else writes contiguous K and only needs one coopmat
+// strip resident at a time.
+uint32_t mm_a_row_len(const std::string& type_name) {
+    if (type_name == "q4_0" || type_name == "q4_1" || type_name == "q5_0" || type_name == "q5_1") {
+        return 32;
+    }
+    return 16;
+}
+
 std::string lut_load_vec_a(const std::string& type_name) {
     if (type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq2_xxs" || type_name == "iq2_xs" || type_name == "iq2_s" || type_name == "iq4_xs") {
         return "8";
@@ -693,8 +717,15 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         string_to_spv(shader_name + "_quant_f16" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), {{"MULMAT_QUANT", "1"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
 
 #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
+        // TiledK keeps the A type compile time: the hot loop indexes a private A row,
+        // so the dequant switch and the load stride have to fold to constants.
         if (coopmat && f16acc && matmul_id_type == MatMulIdType::NONE) {
-            string_to_spv("matmul_quant_f16_tiledk", source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), {{"COOPMAT_QCOM_TILEDK", "1"}, {"MULMAT_QUANT", "1"}, {"B_TYPE", "float16_t"}, {"B_TYPE_SCALAR", "float16_t"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+            for (const auto& tname : type_names) {
+                if (!is_quantized_type(tname) || is_lut_quant(tname) || tname == "f8_e4m3") {
+                    continue;
+                }
+                string_to_spv("matmul_" + tname + "_f16_tiledk", source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), {{"COOPMAT_QCOM_TILEDK", "1"}, {"MULMAT_QUANT", "1"}, {"MM_TYPE_A", "GGML_TYPE_" + to_uppercase(tname)}, {"MM_LOAD_VEC_A", std::to_string(mm_load_vec_a(tname)) + "u"}, {"A_ROW_LEN", std::to_string(mm_a_row_len(tname))}, {"B_TYPE", "float16_t"}, {"B_TYPE_SCALAR", "float16_t"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+            }
         }
 #endif
 
@@ -922,10 +953,10 @@ void process_shaders() {
     string_to_spv("contig_cpy_32", "contig_copy.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}});
     string_to_spv("contig_cpy_f32_i32", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "int"}});
     string_to_spv("contig_cpy_i32_f32", "contig_copy.comp", {{"A_TYPE", "int"}, {"D_TYPE", "float"}});
-    string_to_spv("contig_cpy_f32_f16", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});
 #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
     string_to_spv("contig_cpy_f32_f16_tiledk", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}, {"DST_TILEDK", "1"}});
 #endif
+    string_to_spv("contig_cpy_f32_f16", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});
     string_to_spv("contig_cpy_16", "contig_copy.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("contig_cpy_f16_f32", "contig_copy.comp", {{"A_TYPE", "float16_t"}, {"D_TYPE", "float"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}});
     string_to_spv("contig_cpy_f32_bf16","contig_copy.comp",{{"A_TYPE", "float"}, {"D_TYPE", "uint16_t"}, {"DATA_D_BF16", "1"}});

@@ -24,6 +24,17 @@ void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
 }
 #endif
 
+// Width of the dequant intermediates. store_a() rounds to FLOAT_TYPE anyway, so on an
+// fp16 ALU the wider math is wasted work. Only used where it is value preserving: the
+// quantized value is a small exact integer and the scale is already stored narrow.
+#ifdef COOPMAT_QCOM_TILEDK
+#define DQ_TYPE   FLOAT_TYPE
+#define DQ_TYPEV4 FLOAT_TYPEV4
+#else
+#define DQ_TYPE   float
+#define DQ_TYPEV4 vec4
+#endif
+
 void load_a(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 #if LOAD_VEC_A == 8
@@ -380,10 +391,10 @@ void load_a(const uint pos_a, const uint row, const uint col, const uint idx_m, 
         const uint ib = idx / 4;
         const uint iqs = idx & 0x03;
 
-        const float d = float(a_q4_0_p16.data[ib].d);
+        const DQ_TYPE d = DQ_TYPE(a_q4_0_p16.data[ib].d);
         const uint vui = uint(a_q4_0_p16.data[ib].qs[2*iqs]) | (uint(a_q4_0_p16.data[ib].qs[2*iqs + 1]) << 16);
-        const vec4 v0 = (vec4(unpack8(vui & 0x0F0F0F0F)) - 8.0f) * d;
-        const vec4 v1 = (vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - 8.0f) * d;
+        const DQ_TYPEV4 v0 = (DQ_TYPEV4(unpack8(vui & 0x0F0F0F0F)) - DQ_TYPE(8.0f)) * d;
+        const DQ_TYPEV4 v1 = (DQ_TYPEV4(unpack8((vui >> 4) & 0x0F0F0F0F)) - DQ_TYPE(8.0f)) * d;
 
         store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
         store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
