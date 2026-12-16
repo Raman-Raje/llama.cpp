@@ -1,0 +1,536 @@
+From dd2e89ea94e2bbfc5d053b63360727f5e41b9a47 Mon Sep 17 00:00:00 2001
+From: Raman Shinde <ramashin@blr-ubuntu-grtai02.qualcomm.com>
+Date: Wed, 16 Dec 2026 12:48:09 +0530
+Subject: [PATCH] 0cc4m improved
+
+---
+ ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp     |  2 +-
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      | 11 +++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 92 ++++++++++++-------
+ .../ggml-vulkan/vulkan-shaders/mul_mm.comp    | 77 ++++++++++++++--
+ .../vulkan-shaders/mul_mm_funcs.glsl          | 17 +++-
+ .../vulkan-shaders/vulkan-shaders-gen.cpp     | 35 ++++++-
+ 6 files changed, 184 insertions(+), 50 deletions(-)
+
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+index 322be993a..7fdab06f1 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp
+@@ -320,7 +320,7 @@ static void ggml_vk_comm_sfd_enable_submit_thread(const vk_device & dev) {
+     const vk::Fence     fence = dev->device.createFence({});
+     const uint64_t      one   = 1;
+     vk::TimelineSemaphoreSubmitInfo tsi{ 1, &one, 0, nullptr };
+-    const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
++    const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eComputeShader;
+     vk::SubmitInfo si{ 1, &sem, &stage, 0, nullptr, 0, nullptr };
+     si.setPNext(&tsi);
+     dev->compute_queue->handle->submit(si, fence);
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index c27fcaa59..48355aaff 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -36,6 +36,17 @@ typedef struct VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV {
+ } VkPhysicalDeviceCooperativeMatrixDecodeVectorFeaturesNV;
+ #endif
+ 
++#ifndef VK_QCOM_cooperative_matrix_conversion
++#define VK_QCOM_cooperative_matrix_conversion 1
++#define VK_QCOM_COOPERATIVE_MATRIX_CONVERSION_EXTENSION_NAME "VK_QCOM_cooperative_matrix_conversion"
++#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_CONVERSION_FEATURES_QCOM ((VkStructureType)1000172000)
++typedef struct VkPhysicalDeviceCooperativeMatrixConversionFeaturesQCOM {
++    VkStructureType    sType;
++    void*              pNext;
++    VkBool32           cooperativeMatrixConversion;
++} VkPhysicalDeviceCooperativeMatrixConversionFeaturesQCOM;
++#endif
++
+ #ifndef VK_EXT_cooperative_matrix_maintenance1
+ #define VK_EXT_cooperative_matrix_maintenance1 1
+ #define VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME "VK_EXT_cooperative_matrix_maintenance1"
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index d72952e7f..3aaaae4dd 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -136,7 +136,7 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice&
+         for (const auto& properties : ext_props) {
+             if (strcmp("VK_KHR_cooperative_matrix", properties.extensionName) == 0) {
+                 cooperative_matrix = true;
+-            } else if (strcmp("VK_QCOM_cooperative_matrix_conversion", properties.extensionName) == 0) {
++            } else if (strcmp(VK_QCOM_COOPERATIVE_MATRIX_CONVERSION_EXTENSION_NAME, properties.extensionName) == 0) {
+                 cooperative_matrix_conversion = true;
+             }
+         }
+@@ -2832,19 +2832,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         spec_fn_t cm1_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
+ 
+ #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
+-        if (device->coopmat_qcom_tiledk) {
+-            auto create_tiledk = [&](ggml_type type, const char * name, size_t len, const void * data, const std::vector<uint32_t> & spec) {
+-                ggml_vk_create_pipeline(device, device->pipeline_matmul_tiledk_f16[type], name, len, data, "main", 4,
+-                    sizeof(vk_mat_mat_push_constants), {64, 64, 1}, spec, 32, false, true, 64);
++        auto create_tiledk = [&](ggml_type type, const char * name, size_t len, const void * data) {
++            const uint32_t tiledk_bk = ggml_blck_size(type);
++            const std::vector<uint32_t> tiledk_warptile = {
++                device->subgroup_size, device->coopmat_m, device->coopmat_n, tiledk_bk,
++                device->coopmat_m, device->coopmat_n, 1,
++                device->coopmat_m, device->coopmat_n, device->coopmat_k, device->subgroup_size,
+             };
+-            for (const auto type : non_lut_quant_types) {
+-                create_tiledk(type, "matmul_quant_f16_tiledk", matmul_quant_f16_tiledk_f16acc_cm1_len, matmul_quant_f16_tiledk_f16acc_cm1_data,
+-                    ggml_vk_mul_mm_spec_quant(m_warptile_mmq, true, type));
+-            }
+-#define X_CM1_TILEDK(TYPE, tstr) \
+-            create_tiledk(TYPE, "matmul_" #tstr "_f16_tiledk", matmul_##tstr##_f16_tiledk_f16acc_cm1_len, matmul_##tstr##_f16_tiledk_f16acc_cm1_data, cm1_spec(m_warptile_mmq, true));
+-            FOR_EACH_LUT_TYPE(X_CM1_TILEDK)
+-#undef X_CM1_TILEDK
++                ggml_vk_create_pipeline(device, device->pipeline_matmul_tiledk_f16[type], name,
++                    len, data, "main", 4, sizeof(vk_mat_mat_push_constants),
++                { device->coopmat_m, device->coopmat_n, 1 }, cm1_spec(tiledk_warptile, true),
++                tiledk_bk, false, true, device->subgroup_size);
++        };
++
++        if (device->coopmat_qcom_tiledk) {
++            create_tiledk(GGML_TYPE_Q4_0, "matmul_q4_0_f16_tiledk_f16acc", matmul_q4_0_f16_tiledk_f16acc_cm1_len, matmul_q4_0_f16_tiledk_f16acc_cm1_data);
+         }
+ #endif
+ 
+@@ -5598,7 +5600,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device_extensions.push_back("VK_KHR_cooperative_matrix");
+         }
+ #endif
+-#if defined(VK_QCOM_cooperative_matrix_conversion) && defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
++#if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
+         VkPhysicalDeviceCooperativeMatrixConversionFeaturesQCOM qcom_features {};
+         qcom_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_CONVERSION_FEATURES_QCOM;
+         if (device->architecture == vk_device_architecture::QUALCOMM_ADRENO &&
+@@ -7417,19 +7419,30 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
+ 
+     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
+-    const vk_pipeline & tiledk_pipeline = ctx->device->pipeline_matmul_tiledk_f16[src0->type];
++    const vk_pipeline tiledk_pipeline = ctx->device->pipeline_matmul_tiledk_f16[src0->type];
+     const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
+-    // The usual N chunking assumes each B column has a contiguous K row.
+-    const bool tiledk = tiledk_pipeline != nullptr && !x_non_contig && !needs_64b_indexing &&
+-                        ne11 <= uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[1]) * tiledk_pipeline->wg_denoms[1] &&
+-                        src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && ne10 % tiledk_pipeline->align == 0 &&
++    // TiledK column strips cannot use the generic N-chunk buffer offset, and there is
++    // no 64b indexing variant of the TiledK pipelines.
++    const uint64_t tiledk_max_n = tiledk_pipeline != nullptr ?
++        uint64_t(ctx->device->properties.limits.maxComputeWorkGroupCount[1]) * tiledk_pipeline->wg_denoms[1] : 0;
++    const bool tiledk_b = ctx->device->coopmat_qcom_tiledk &&
++                         tiledk_pipeline != nullptr &&
++                         ctx->device->pipeline_contig_cpy_f32_f16_tiledk != nullptr &&
++                         !needs_64b_indexing &&
++                         ne11 <= tiledk_max_n &&
++                         src1->type == GGML_TYPE_F32 &&
++                         ggml_vk_dim01_contiguous(src0) &&
++                         ggml_is_contiguous(src1) &&
++                         ne10 % tiledk_pipeline->align == 0 &&
+                         ggml_vk_get_mul_mat_mat_f16acc(ctx, src0->type, GGML_TYPE_F16, ggml_prec_get_acc(dst));
+-    const bool can_quantize_y = !tiledk && (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
++    const bool can_quantize_y = !tiledk_b &&
++                                (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
+                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
+     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
+     const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
+ 
+-    const ggml_type y_kernel_type = tiledk ? GGML_TYPE_F16 : ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
++    const ggml_type y_kernel_type = tiledk_b ? GGML_TYPE_F16 :
++        ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
+                                         ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b);
+ 
+     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1;
+@@ -7438,10 +7451,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+ 
+     ggml_type mmp_type_a = src0->type;
+     const ggml_type mmp_type_b = y_kernel_type;
+-    const std::vector<vk_matmul_pipeline_pair> * mmp_map = tiledk ? nullptr :
++    const std::vector<vk_matmul_pipeline_pair> * mmp_map = tiledk_b ? nullptr :
+         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
+ 
+-    const bool qx_needs_dequant = !tiledk && (mmp_map == nullptr || x_non_contig);
++    const bool qx_needs_dequant = !tiledk_b && (mmp_map == nullptr || x_non_contig);
+     const bool qy_needs_dequant = y_needs_reformat;
+ 
+     if (qx_needs_dequant) {
+@@ -7450,10 +7463,18 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
+     }
+ 
+-    GGML_ASSERT(tiledk || mmp_map != nullptr);
++    vk_pipeline pipeline;
++    uint32_t split_k;
++    uint32_t stream_k_groups = 0;
++    if (tiledk_b) {
++        pipeline = tiledk_pipeline;
++        GGML_ASSERT(ne10 % pipeline->align == 0);
++        split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, false);
++    } else {
++        GGML_ASSERT(mmp_map != nullptr);
+ 
+     const std::vector<vk_matmul_pipeline_pair> * regular_mmp_map = mmp_map;
+-    bool use_stream_k = !tiledk && ctx->device->coopmat2 && !ctx->device->disable_stream_k && !disable_split_k;
++        bool use_stream_k = ctx->device->coopmat2 && !ctx->device->disable_stream_k && !disable_split_k;
+     if (use_stream_k) {
+         mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, true);
+         if (mmp_map == nullptr) {
+@@ -7462,28 +7483,29 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         }
+     }
+ 
+-    const uint32_t kpad = (tiledk || quantize_y) ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
++        const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
+     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && ne11 > 8;
+     if (use_stream_k && !aligned) {
+         mmp_map = regular_mmp_map;
+         use_stream_k = false;
+     }
+ 
+-    vk_pipeline pipeline = tiledk ? tiledk_pipeline : ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
++        pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
+ 
+-    const bool narrow_n = !tiledk && mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
+-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
+-    const uint32_t stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
++        const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
++        split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
++        stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
+     if (use_stream_k && stream_k_groups == 0) {
+         pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false);
+     }
++    }
+ 
+     if (needs_64b_indexing) {
+         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+     }
+ 
+     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking
+-    uint32_t padded_n = qy_needs_dequant && !tiledk ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) : ne11;
++    uint32_t padded_n = qy_needs_dequant && !tiledk_b ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) : ne11;
+     const uint64_t x_ne = ggml_nelements(src0);
+     // 128 elements per Q8_1 x4 block
+     const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
+@@ -7504,7 +7526,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+     } else {
+         to_fp16_vk_0 = ggml_vk_get_to_fp16(ctx, src0->type);
+     }
+-    if (tiledk) {
++    if (tiledk_b) {
+         to_fp16_vk_1 = ctx->device->pipeline_contig_cpy_f32_f16_tiledk;
+     } else if (y_needs_reformat) {
+         to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, y_kernel_type);
+@@ -14184,7 +14206,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
+ 
+             if (vk_perf_logger_enabled && vk_perf_logger_concurrent) {
+                 ctx->query_node_idx[ctx->query_idx] = node_idx;
+-                compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
++                compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, ctx->query_pool, ctx->query_idx++);
+                 ggml_vk_sync_buffers(ctx, compute_ctx);
+             }
+         }
+@@ -16220,7 +16242,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+         GGML_ASSERT(ctx->compute_ctx.expired());
+         compute_ctx = ggml_vk_get_compute_ctx(ctx);
+         ctx->query_idx = 0;
+-        compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
++        compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, ctx->query_pool, ctx->query_idx++);
+         ggml_vk_sync_buffers(ctx, compute_ctx);
+     }
+ 
+@@ -16583,7 +16605,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
+                 // track a single node/fusion for the current query
+                 ctx->query_nodes[ctx->query_idx] = cgraph->nodes[i];
+                 ctx->query_fusion_names[ctx->query_idx] = fusion_string;
+-                compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
++                compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, ctx->query_pool, ctx->query_idx++);
+                 ggml_vk_sync_buffers(ctx, compute_ctx);
+             } else {
+                 // track a fusion string and number of fused ops for the current node_idx
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+index afb0986fa..841ed4411 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+@@ -37,8 +37,14 @@
+ 
+ #ifdef MULMAT_QUANT
+ #include "ggml_type_ids.glsl"
++#ifdef MM_TYPE_A
++// TiledK builds one shader per A type so that the dequant chain, the A load stride
++// and the A row indices all fold to constants.
++const uint MmTypeA = MM_TYPE_A;
++#else
+ layout (constant_id = 12) const uint MmTypeA = 0;
+ #endif
++#endif
+ 
+ #include "types.glsl"
+ #include "dot_product_funcs.glsl"
+@@ -57,6 +63,10 @@ layout (constant_id = 11) const uint ALIGNED = 0;
+ 
+ #ifdef MULMAT_QUANT
+ 
++#ifdef MM_LOAD_VEC_A
++// A literal keeps the A load loops unrolled and the private A row constant indexed.
++#define mm_load_vec_a() MM_LOAD_VEC_A
++#else
+ uint mm_load_vec_a() {
+     switch (MmTypeA) {
+     case GGML_TYPE_Q1_0:
+@@ -76,6 +86,7 @@ uint mm_load_vec_a() {
+     }
+ }
+ #endif
++#endif
+ 
+ #if !defined(TO_FLOAT_TYPE)
+ #define TO_FLOAT_TYPE FLOAT_TYPE
+@@ -188,12 +199,26 @@ layout (constant_id = 5) const uint WN = 32;
+ layout (constant_id = 6) const uint WMITER = 2;
+ layout (constant_id = 7) const uint TM = 4;
+ layout (constant_id = 8) const uint TN = 2;
++#ifdef COOPMAT_QCOM_TILEDK
++// Must match TILEK in tiledk_layout.glsl. A literal lets the K loop unroll, so the
++// per strip A load and extractSubArrayQCOM see constant offsets.
++#ifndef TILEK
++#define TILEK 16
++#endif
++#define TK TILEK
++#else
+ layout (constant_id = 9) const uint TK = 1;  // Only needed for coopmat
++#endif
+ layout (constant_id = 10) const uint WARP = 32;
+ 
+ #if defined(DATA_A_F32) || defined(DATA_A_F16)
+ #define BK 32
+ #define BK_STEP 4
++#elif defined(COOPMAT_QCOM_TILEDK)
++// Fixed when the TiledK pipeline is created; a literal lets A_ROW_LEN be compared
++// against it by the preprocessor.
++#define BK 32
++#define BK_STEP 2
+ #else
+ layout (constant_id = 3) const uint BK = 16;  // Assumed to be 32 if working with a quant
+ #define BK_STEP 2
+@@ -218,7 +243,15 @@ layout(constant_id = 15) const bool stream_k = false;
+ 
+ #ifdef COOPMAT_QCOM_TILEDK
+ #include "tiledk_layout.glsl"
+-FLOAT_TYPE a_row[BK];
++// Span of K that one pass of the A load writes. Most types dequantize contiguous K,
++// so the row only has to hold the TK wide strip the next coopmat step consumes;
++// nibble packed blocks (q4_0, q4_1, q5_0, q5_1) split a block across both halves of
++// the tile and need the full BK. Keeping the row as short as the type allows stops it
++// from spilling, which extractSubArrayQCOM requires.
++#ifndef A_ROW_LEN
++#define A_ROW_LEN BK
++#endif
++FLOAT_TYPE a_row[A_ROW_LEN];
+ #else
+ shared FLOAT_TYPEV2 buf_a[BM * SHMEM_STRIDE];
+ shared FLOAT_TYPEV2 buf_b[BN * SHMEM_STRIDE];
+@@ -238,6 +271,11 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
+ #endif
+ 
+ void main() {
++#ifdef COOPMAT_QCOM_TILEDK
++    if (BM != TM || BN != TN || TK != TILEK_U || gl_NumSubgroups != 1) {
++        return;
++    }
++#endif
+ #ifdef MUL_MAT_ID
+     const uint tile_idx = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+     if (tile_idx >= data_row_map[0]) {
+@@ -378,7 +416,12 @@ void main() {
+         batch_idx_a * (p.batch_stride_a / LOAD_VEC_A_EFF) +
+ #endif
+         (ir * BM * p.stride_a + start_k) / LOAD_VEC_A_EFF;
+-#ifdef MUL_MAT_ID
++#ifdef COOPMAT_QCOM_TILEDK
++    const uint row_a = ir * BM + tiw;
++    // Clamp the column once; the store drops the lanes past p.N.
++    const uint col_b = min(ic * BN + tiw, p.N - 1);
++    const uint pos_b = batch_idx * p.batch_stride_b;
++#elif defined(MUL_MAT_ID)
+     uint pos_b = 0;
+ #else
+     uint pos_b = (batch_idx * p.batch_stride_b + ic * BN * p.stride_b + start_k) / LOAD_VEC_B_EFF;
+@@ -409,9 +452,8 @@ void main() {
+ 
+     for (uint block = start_k; block < end_k; block += BK) {
+ #ifdef COOPMAT_QCOM_TILEDK
+-        const uint row_a = ir * BM + tiw;
+-        const uint col_b = ic * BN + tiw;
+-
++#if A_ROW_LEN == BK
++        // This type needs the whole tile resident at once, so load it up front.
+         if (row_a < p.M) {
+             [[unroll]] for (uint slice = 0; slice < BK / LOAD_VEC_A_EFF; ++slice) {
+                 load_a(pos_a, slice, tiw, row_a, block, end_k);
+@@ -421,6 +463,7 @@ void main() {
+                 a_row[i] = FLOAT_TYPE(0.0f);
+             }
+         }
++#endif
+ #else
+         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+             load_a(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
+@@ -441,9 +484,9 @@ void main() {
+ 
+         barrier();
+ 
++        pos_a += BK / LOAD_VEC_A_EFF;
+         pos_b += BK / LOAD_VEC_B_EFF;
+ #endif
+-        pos_a += BK / LOAD_VEC_A_EFF;
+ 
+ #ifdef COOPMAT
+ #ifdef MUL_MAT_ID
+@@ -453,7 +496,21 @@ void main() {
+             [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+ #ifdef COOPMAT_QCOM_TILEDK
+                 FLOAT_TYPE vec_a[TK];
++#if A_ROW_LEN == BK
+                 extractSubArrayQCOM(a_row, i, vec_a);
++#else
++                // Dequantize straight into the strip this step consumes.
++                if (row_a < p.M) {
++                    [[unroll]] for (uint slice = 0; slice < A_ROW_LEN / LOAD_VEC_A_EFF; ++slice) {
++                        load_a(pos_a + i / LOAD_VEC_A_EFF, slice, tiw, row_a, block + i, end_k);
++                    }
++                } else {
++                    [[unroll]] for (uint z = 0; z < A_ROW_LEN; ++z) {
++                        a_row[z] = FLOAT_TYPE(0.0f);
++                    }
++                }
++                extractSubArrayQCOM(a_row, 0, vec_a);
++#endif
+                 vectorToCoopmatQCOM(vec_a, cache_a);
+ #else
+                 // Load from shared into cache
+@@ -463,9 +520,9 @@ void main() {
+                 [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+ #ifdef COOPMAT_QCOM_TILEDK
+                     FLOAT_TYPE vec_b[TK];
+-                    const uint b_base = batch_idx * p.batch_stride_b + (block + i) * p.N + col_b * TILEK_U;
++                    const uint b_base = pos_b + tiledk_first_idx(col_b, block + i, p.N);
+                     [[unroll]] for (uint kk = 0; kk < TK; ++kk) {
+-                        vec_b[kk] = col_b < p.N ? data_b_scalar[b_base + kk] : FLOAT_TYPE(0.0f);
++                        vec_b[kk] = data_b_scalar[b_base + kk];
+                     }
+                     vectorToCoopmatQCOM(vec_b, cache_b);
+ #else
+@@ -515,7 +572,9 @@ void main() {
+         }
+ #endif
+ 
+-#ifndef COOPMAT_QCOM_TILEDK
++#ifdef COOPMAT_QCOM_TILEDK
++        pos_a += BK / LOAD_VEC_A_EFF;
++#else
+         barrier();
+ #endif
+     }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+index ce2cfdda4..a6502a276 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+@@ -24,6 +24,17 @@ void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
+ }
+ #endif
+ 
++// Width of the dequant intermediates. store_a() rounds to FLOAT_TYPE anyway, so on an
++// fp16 ALU the wider math is wasted work. Only used where it is value preserving: the
++// quantized value is a small exact integer and the scale is already stored narrow.
++#ifdef COOPMAT_QCOM_TILEDK
++#define DQ_TYPE   FLOAT_TYPE
++#define DQ_TYPEV4 FLOAT_TYPEV4
++#else
++#define DQ_TYPE   float
++#define DQ_TYPEV4 vec4
++#endif
++
+ void load_a(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
+ #if defined(DATA_A_F32) || defined(DATA_A_F16)
+ #if LOAD_VEC_A == 8
+@@ -380,10 +391,10 @@ void load_a(const uint pos_a, const uint row, const uint col, const uint idx_m,
+         const uint ib = idx / 4;
+         const uint iqs = idx & 0x03;
+ 
+-        const float d = float(a_q4_0_p16.data[ib].d);
++        const DQ_TYPE d = DQ_TYPE(a_q4_0_p16.data[ib].d);
+         const uint vui = uint(a_q4_0_p16.data[ib].qs[2*iqs]) | (uint(a_q4_0_p16.data[ib].qs[2*iqs + 1]) << 16);
+-        const vec4 v0 = (vec4(unpack8(vui & 0x0F0F0F0F)) - 8.0f) * d;
+-        const vec4 v1 = (vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - 8.0f) * d;
++        const DQ_TYPEV4 v0 = (DQ_TYPEV4(unpack8(vui & 0x0F0F0F0F)) - DQ_TYPE(8.0f)) * d;
++        const DQ_TYPEV4 v1 = (DQ_TYPEV4(unpack8((vui >> 4) & 0x0F0F0F0F)) - DQ_TYPE(8.0f)) * d;
+ 
+         store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
+         store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 7047130b3..cc0978242 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -251,6 +251,30 @@ bool is_lut_quant(const std::string& type_name) {
+     return is_iq_quant(type_name) || type_name == "mxfp4" || type_name == "nvfp4";
+ }
+ 
++// Mirrors mm_load_vec_a() in mul_mm.comp, for the TiledK shaders that know their A
++// type at compile time and use a literal instead of the switch.
++uint32_t mm_load_vec_a(const std::string& type_name) {
++    if (type_name == "q1_0" || type_name == "q4_0" || type_name == "q4_1" || type_name == "q5_1") {
++        return 8;
++    }
++    if (type_name == "q2_0" || type_name == "q5_0" || type_name == "q8_0" ||
++        type_name == "q2_k" || type_name == "q4_k" || type_name == "q5_k") {
++        return 4;
++    }
++    return 2;
++}
++
++// Span of K that one pass of load_a() writes, for the TiledK shader's private A row.
++// These types dequantize the two nibbles of a byte 16 values apart, so a pass covers
++// the whole K tile; everything else writes contiguous K and only needs one coopmat
++// strip resident at a time.
++uint32_t mm_a_row_len(const std::string& type_name) {
++    if (type_name == "q4_0" || type_name == "q4_1" || type_name == "q5_0" || type_name == "q5_1") {
++        return 32;
++    }
++    return 16;
++}
++
+ std::string lut_load_vec_a(const std::string& type_name) {
+     if (type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq2_xxs" || type_name == "iq2_xs" || type_name == "iq2_s" || type_name == "iq4_xs") {
+         return "8";
+@@ -693,8 +717,15 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
+         string_to_spv(shader_name + "_quant_f16" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), {{"MULMAT_QUANT", "1"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+ 
+ #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
++        // TiledK keeps the A type compile time: the hot loop indexes a private A row,
++        // so the dequant switch and the load stride have to fold to constants.
+         if (coopmat && f16acc && matmul_id_type == MatMulIdType::NONE) {
+-            string_to_spv("matmul_quant_f16_tiledk", source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), {{"COOPMAT_QCOM_TILEDK", "1"}, {"MULMAT_QUANT", "1"}, {"B_TYPE", "float16_t"}, {"B_TYPE_SCALAR", "float16_t"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
++            for (const auto& tname : type_names) {
++                if (!is_quantized_type(tname) || is_lut_quant(tname) || tname == "f8_e4m3") {
++                    continue;
++                }
++                string_to_spv("matmul_" + tname + "_f16_tiledk", source_name, merge_maps(merge_maps(base_dict, quant_float_type_dict), {{"COOPMAT_QCOM_TILEDK", "1"}, {"MULMAT_QUANT", "1"}, {"MM_TYPE_A", "GGML_TYPE_" + to_uppercase(tname)}, {"MM_LOAD_VEC_A", std::to_string(mm_load_vec_a(tname)) + "u"}, {"A_ROW_LEN", std::to_string(mm_a_row_len(tname))}, {"B_TYPE", "float16_t"}, {"B_TYPE_SCALAR", "float16_t"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
++            }
+         }
+ #endif
+ 
+@@ -922,10 +953,10 @@ void process_shaders() {
+     string_to_spv("contig_cpy_32", "contig_copy.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}});
+     string_to_spv("contig_cpy_f32_i32", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "int"}});
+     string_to_spv("contig_cpy_i32_f32", "contig_copy.comp", {{"A_TYPE", "int"}, {"D_TYPE", "float"}});
+-    string_to_spv("contig_cpy_f32_f16", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});
+ #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
+     string_to_spv("contig_cpy_f32_f16_tiledk", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}, {"DST_TILEDK", "1"}});
+ #endif
++    string_to_spv("contig_cpy_f32_f16", "contig_copy.comp", {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}});
+     string_to_spv("contig_cpy_16", "contig_copy.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}});
+     string_to_spv("contig_cpy_f16_f32", "contig_copy.comp", {{"A_TYPE", "float16_t"}, {"D_TYPE", "float"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}});
+     string_to_spv("contig_cpy_f32_bf16","contig_copy.comp",{{"A_TYPE", "float"}, {"D_TYPE", "uint16_t"}, {"DATA_D_BF16", "1"}});
+-- 
+2.51.0
+
