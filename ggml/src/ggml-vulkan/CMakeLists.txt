@@ -101,6 +101,12 @@ if (Vulkan_FOUND)
             "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat_tiledk_conversion.comp"
             "GGML_VULKAN_TILEDK_GLSLC_SUPPORT"
         )
+
+        test_shader_extension_support(
+            "GL_EXT_split_barrier"
+            "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/split_barrier.comp"
+            "GGML_VULKAN_SPLIT_BARRIER_GLSLC_SUPPORT"
+        )        
     endif()
 
     test_shader_extension_support(

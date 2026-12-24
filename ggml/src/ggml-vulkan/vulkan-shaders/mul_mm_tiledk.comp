@@ -10,11 +10,14 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 
 #extension GL_QCOM_cooperative_matrix_conversion : require
+#extension GL_EXT_split_barrier : enable
 
 #include "types.glsl"
 #include "tiledk_layout.glsl"
 
-#define TILES_PER_BLOCK (QUANT_K / TILEK)
+#if QUANT_K != 2 * TILEK
+#error "A block must hold two TILEK strips"
+#endif
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -58,8 +61,26 @@ layout(constant_id = 9)  const uint TK = 16;
 layout(constant_id = 10) const uint WARP = 64;
 layout(constant_id = 11) const bool ALIGNED = true;
 
+float16_t vecA[QUANT_K];
+
+void unpack_a(const uint16_t vuh[8], const float16_t d) {
+    [[unroll]] for (uint i = 0; i < QUANT_K / 8; i++) {
+        const uint vui = uint(vuh[2 * i]) | (uint(vuh[2 * i + 1]) << 16);
+        const f16vec4 v0 = (f16vec4(unpack8((vui >> 0) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
+        const f16vec4 v1 = (f16vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
+        vecA[4 * i + 0]  = v0.x;
+        vecA[4 * i + 1]  = v0.y;
+        vecA[4 * i + 2]  = v0.z;
+        vecA[4 * i + 3]  = v0.w;
+        vecA[4 * i + 16] = v1.x;
+        vecA[4 * i + 17] = v1.y;
+        vecA[4 * i + 18] = v1.z;
+        vecA[4 * i + 19] = v1.w;
+    }
+}
+
 void main() {
-    if (BM != TM || BN != TN || TK != TILEK || gl_NumSubgroups != 1) {
+    if (BM % TM != 0 || BN % TN != 0 || TK != TILEK || gl_NumSubgroups != (BM / TM) * (BN / TN)) {
         return;
     }
 
@@ -78,57 +99,67 @@ void main() {
     const uint ik = gl_WorkGroupID.x / blocks_m;
     const uint ic = gl_WorkGroupID.y;
 
+    const uint warp_r = gl_SubgroupID % (BM / TM);
+    const uint warp_c = gl_SubgroupID / (BM / TM);
+
     const uint lane = gl_SubgroupInvocationID;
 
     const uint start_k = ik * p.k_split;
     const uint end_k = min(p.K, (ik + 1) * p.k_split);
 
-    uint ib = (batch_idx_a * p.batch_stride_a + (ir * BM + lane) * p.stride_a + start_k) / QUANT_K;
-    uint pos_b = batch_idx * p.batch_stride_b + start_k * p.N + (ic * BN + lane) * TILEK;
+    // Rows past M load row M - 1. The store skips them.
+    const uint row_a = min(ir * BM + warp_r * TM + lane, p.M - 1);
+    uint ib = (batch_idx_a * p.batch_stride_a + row_a * p.stride_a + start_k) / QUANT_K;
+    uint pos_b = batch_idx * p.batch_stride_b + start_k * p.N + (ic * BN + warp_c * TN + lane) * TILEK;
 
     coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> matA;
     coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> matB;
     coopmat<float16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> matC =
         coopmat<float16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
 
-    float16_t vecA[QUANT_K];
     float16_t vecA_tile[TK];
     float16_t vecB[TK];
+    uint16_t vuh[8];
+    float16_t d;
 
-    for (uint k = start_k; k < end_k; k += QUANT_K) {
-        const float16_t d = data_a_packed16[ib].d;
-        [[unroll]] for (uint i = 0; i < QUANT_K / 8; i++) {
-            const uint vui = uint(data_a_packed16[ib].qs[2 * i]) | (uint(data_a_packed16[ib].qs[2 * i + 1]) << 16);
-            const f16vec4 v0 = (f16vec4(unpack8((vui >> 0) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
-            const f16vec4 v1 = (f16vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
-            vecA[4 * i + 0]  = v0.x;
-            vecA[4 * i + 1]  = v0.y;
-            vecA[4 * i + 2]  = v0.z;
-            vecA[4 * i + 3]  = v0.w;
-            vecA[4 * i + 16] = v1.x;
-            vecA[4 * i + 17] = v1.y;
-            vecA[4 * i + 18] = v1.z;
-            vecA[4 * i + 19] = v1.w;
-        }
-        ib += 1;
+    // Adreno gives wrong results or hangs on large dispatches without a full barrier before the split barriers.
+    barrier();
 
-        [[unroll]] for (uint t = 0; t < TILES_PER_BLOCK; t++) {
-            extractSubArrayQCOM(vecA, t * TILEK, vecA_tile);
+    for (uint k = start_k; k < end_k; k += TK) {
+        const bool new_block = k % QUANT_K == 0;
 
             [[unroll]] for (uint kk = 0; kk < TK; kk++) {
                 vecB[kk] = data_b[pos_b + kk];
             }
             pos_b += TILEK * p.N;
 
+        if (new_block) {
+            d = data_a_packed16[ib].d;
+            [[unroll]] for (uint i = 0; i < 8; i++) {
+                vuh[i] = data_a_packed16[ib].qs[i];
+            }
+            ib += 1;
+        }
+
+        controlBarrierArrive(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+
+        if (new_block) {
+            unpack_a(vuh, d);
+            extractSubArrayQCOM(vecA, 0, vecA_tile);
+        } else {
+            extractSubArrayQCOM(vecA, TILEK, vecA_tile);
+        }
+
             vectorToCoopmatQCOM(vecA_tile, matA);
             vectorToCoopmatQCOM(vecB, matB);
 
             matC = coopMatMulAdd(matA, matB, matC);
-        }
+
+        controlBarrierWait(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
     }
 
-    const uint dr = ir * BM;
-    const uint dc = ic * BN;
+    const uint dr = ir * BM + warp_r * TM;
+    const uint dc = ic * BN + warp_c * TN;
 
     const uint offsets = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
 

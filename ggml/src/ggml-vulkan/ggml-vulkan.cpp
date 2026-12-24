@@ -136,7 +136,7 @@ static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& 
         for (const auto& properties : ext_props) {
             if (strcmp("VK_KHR_cooperative_matrix", properties.extensionName) == 0) {
                 cooperative_matrix = true;
-            } else if (strcmp("VK_QCOM_cooperative_matrix_conversion", properties.extensionName) == 0) {
+            } else if (strcmp(VK_QCOM_COOPERATIVE_MATRIX_CONVERSION_EXTENSION_NAME, properties.extensionName) == 0) {
                 cooperative_matrix_conversion = true;
             }
         }
@@ -2834,14 +2834,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
         auto tiledk_create = [&](ggml_type type, const char * name, size_t len, const void * data) {
             const uint32_t tiledk_bk = ggml_blck_size(type);
+            // 2x2 subgroups per workgroup, each subgroup computes one coopmat_m x coopmat_n tile
+            const uint32_t tiledk_wg_m = 2;
+            const uint32_t tiledk_wg_n = 2;
+            const uint32_t tiledk_bm = tiledk_wg_m * device->coopmat_m;
+            const uint32_t tiledk_bn = tiledk_wg_n * device->coopmat_n;
             const std::vector<uint32_t> tiledk_warptile = {
-                device->subgroup_size, device->coopmat_m, device->coopmat_n, tiledk_bk,
+                tiledk_wg_m * tiledk_wg_n * device->subgroup_size, tiledk_bm, tiledk_bn, tiledk_bk,
                 device->coopmat_m, device->coopmat_n, 1,
                 device->coopmat_m, device->coopmat_n, device->coopmat_k, device->subgroup_size,
             };
             ggml_vk_create_pipeline(device, device->pipeline_matmul_tiledk_f16[type], name,
                 len, data, "main", 4, sizeof(vk_mat_mat_push_constants),
-                { device->coopmat_m, device->coopmat_n, 1 }, cm1_spec(tiledk_warptile, true),
+                { tiledk_bm, tiledk_bn, 1 }, cm1_spec(tiledk_warptile, true),
                 tiledk_bk, false, true, device->subgroup_size);
         };
 
@@ -4784,6 +4789,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         bool shader_float8_extension = false;
         bool workgroup_memory_explicit_layout_support = false;
         bool shader_clock_support = false;
+        bool split_barrier_ext = false;
 
         for (const auto& properties : ext_props) {
             if (strcmp("VK_KHR_maintenance4", properties.extensionName) == 0) {
@@ -4856,6 +4862,8 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->memory_priority = true;
             } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                 device->external_memory_host = true;
+            } else if (strcmp(VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME, properties.extensionName) == 0) {
+                split_barrier_ext = true;
             } else if (strcmp("VK_KHR_external_semaphore_fd", properties.extensionName) == 0) {
                 device->external_semaphore = true;
 #if defined(VK_EXT_shader_64bit_indexing)
@@ -4866,7 +4874,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                 internally_sync_support = true;
             } else if (strcmp("VK_EXT_device_fault", properties.extensionName) == 0) {
                 device->device_fault = true;
-            }
+            }            
         }
 
         vk::PhysicalDeviceProperties2 props2;
@@ -5159,6 +5167,25 @@ vk_device ggml_vk_get_device(size_t idx) {
             last_struct = (VkBaseOutStructure *)&coopmat2_decode_vector_features;
             device_extensions.push_back(VK_NV_COOPERATIVE_MATRIX_DECODE_VECTOR_EXTENSION_NAME);
         }
+
+        // The tiledk matmul is Adreno only. Query its features only on Adreno.
+        const bool tiledk_arch = device->architecture == vk_device_architecture::QUALCOMM_ADRENO;
+
+        VkPhysicalDeviceCooperativeMatrixConversionFeaturesQCOM coopmat_conversion_features {};
+        coopmat_conversion_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_CONVERSION_FEATURES_QCOM;
+        if (tiledk_arch) {
+            last_struct->pNext = (VkBaseOutStructure *)&coopmat_conversion_features;
+            last_struct = (VkBaseOutStructure *)&coopmat_conversion_features;
+            device_extensions.push_back(VK_QCOM_COOPERATIVE_MATRIX_CONVERSION_EXTENSION_NAME);
+        }
+
+        VkPhysicalDeviceShaderSplitBarrierFeaturesEXT split_barrier_features {};
+        split_barrier_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT;
+        if (tiledk_arch && split_barrier_ext) {
+            last_struct->pNext = (VkBaseOutStructure *)&split_barrier_features;
+            last_struct = (VkBaseOutStructure *)&split_barrier_features;
+            device_extensions.push_back(VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME);
+        }        
 
 #if defined(VK_KHR_shader_bfloat16)
         VkPhysicalDeviceShaderBfloat16FeaturesKHR bfloat16_features {};
@@ -5610,9 +5637,22 @@ vk_device ggml_vk_get_device(size_t idx) {
             device_extensions.push_back("VK_KHR_cooperative_matrix");
         }
 #endif
-        if (device->tiledK_support) {
-            device_extensions.push_back("VK_QCOM_cooperative_matrix_conversion");
+#if defined(GGML_VULKAN_SPLIT_BARRIER_GLSLC_SUPPORT)
+        const bool split_barrier_glslc = true;
+#else
+        const bool split_barrier_glslc = false;
+#endif
+        if (tiledk_arch) {
+            const bool coopmat_conversion = coopmat_conversion_features.cooperativeMatrixConversion;
+            const bool split_barrier = split_barrier_ext && split_barrier_features.shaderSplitBarrier;
+            GGML_LOG_DEBUG("ggml_vulkan: %zu tiledk: candidate=%d coopmat_conversion=%d split_barrier=%d split_barrier_glslc=%d\n",
+                           idx, device->tiledK_support, coopmat_conversion, split_barrier, split_barrier_glslc);
+            // The tiledk shader always uses split barriers.
+            device->tiledK_support = device->tiledK_support && coopmat_conversion && split_barrier && split_barrier_glslc;
         }
+        // Enable the features only when tiledk uses them.
+        coopmat_conversion_features.cooperativeMatrixConversion = device->tiledK_support;
+        split_barrier_features.shaderSplitBarrier = device->tiledK_support;
         device->name = GGML_VK_NAME + std::to_string(idx);
 
         device_create_info
