@@ -1,0 +1,315 @@
+From 752327ff51a1d9e527c581a0459d15491fcbfeeb Mon Sep 17 00:00:00 2001
+From: Raman Shinde <ramashin@blr-ubuntu-grtai02.qualcomm.com>
+Date: Thu, 24 Dec 2026 17:30:03 +0530
+Subject: [PATCH 1/2] vulkan : use 2x2 subgroups and split barriers in the
+ tiledk matmul
+
+Assisted-by: Claude Opus 5.5
+---
+ ggml/src/ggml-vulkan/CMakeLists.txt           |  6 ++
+ ggml/src/ggml-vulkan/ggml-vulkan-types.h      | 11 +++
+ ggml/src/ggml-vulkan/ggml-vulkan.cpp          | 39 +++++++-
+ .../feature-tests/split_barrier.comp          | 11 +++
+ .../vulkan-shaders/mul_mm_tiledk.comp         | 93 ++++++++++++-------
+ 5 files changed, 127 insertions(+), 33 deletions(-)
+ create mode 100644 ggml/src/ggml-vulkan/vulkan-shaders/feature-tests/split_barrier.comp
+
+diff --git a/ggml/src/ggml-vulkan/CMakeLists.txt b/ggml/src/ggml-vulkan/CMakeLists.txt
+index d8eabb522..c89422b44 100644
+--- a/ggml/src/ggml-vulkan/CMakeLists.txt
++++ b/ggml/src/ggml-vulkan/CMakeLists.txt
+@@ -101,6 +101,12 @@ if (Vulkan_FOUND)
+             "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat_tiledk_conversion.comp"
+             "GGML_VULKAN_TILEDK_GLSLC_SUPPORT"
+         )
++
++        test_shader_extension_support(
++            "GL_EXT_split_barrier"
++            "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/split_barrier.comp"
++            "GGML_VULKAN_SPLIT_BARRIER_GLSLC_SUPPORT"
++        )
+     endif()
+ 
+     test_shader_extension_support(
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 3e74f1e2c..5e95eeddb 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -25,6 +25,17 @@ DispatchLoaderDynamic & ggml_vk_default_dispatcher();
+ 
+ #include <vulkan/vulkan.hpp>
+ 
++#ifndef VK_EXT_shader_split_barrier
++#define VK_EXT_shader_split_barrier 1
++#define VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME "VK_EXT_shader_split_barrier"
++#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT ((VkStructureType)1000305000)
++typedef struct VkPhysicalDeviceShaderSplitBarrierFeaturesEXT {
++    VkStructureType    sType;
++    void*              pNext;
++    VkBool32           shaderSplitBarrier;
++} VkPhysicalDeviceShaderSplitBarrierFeaturesEXT;
++#endif
++
+ #ifndef VK_NV_cooperative_matrix_decode_vector
+ #define VK_NV_cooperative_matrix_decode_vector 1
+ #define VK_NV_COOPERATIVE_MATRIX_DECODE_VECTOR_EXTENSION_NAME "VK_NV_cooperative_matrix_decode_vector"
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index a7f0f672f..370d0138c 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2834,15 +2834,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
+         auto tiledk_create = [&](ggml_type type, const char * name, size_t len, const void * data) {
+             const uint32_t tiledk_bk = ggml_blck_size(type);
++            // 2x2 subgroups per workgroup, each subgroup computes one coopmat_m x coopmat_n tile
++            const uint32_t tiledk_wg_m = 2;
++            const uint32_t tiledk_wg_n = 2;
++            const uint32_t tiledk_bm = tiledk_wg_m * device->coopmat_m;
++            const uint32_t tiledk_bn = tiledk_wg_n * device->coopmat_n;
+             const std::vector<uint32_t> tiledk_warptile = {
+-                device->subgroup_size, device->coopmat_m, device->coopmat_n, tiledk_bk,
++                tiledk_wg_m * tiledk_wg_n * device->subgroup_size, tiledk_bm, tiledk_bn, tiledk_bk,
+                 device->coopmat_m, device->coopmat_n, 1,
+                 device->coopmat_m, device->coopmat_n, device->coopmat_k, device->subgroup_size,
+             };
+             ggml_vk_create_pipeline(device, device->pipeline_matmul_tiledk_f16[type], name,
+                 len, data, "main", 4, sizeof(vk_mat_mat_push_constants),
+-                { device->coopmat_m, device->coopmat_n, 1 }, cm1_spec(tiledk_warptile, true),
++                { tiledk_bm, tiledk_bn, 1 }, cm1_spec(tiledk_warptile, true),
+                 tiledk_bk, false, true, device->subgroup_size);
++            GGML_LOG_DEBUG("ggml_vulkan: tiledk pipeline %s: wg_size=%u subgroups=%ux%u tile=%ux%u bk=%u\n",
++                           name, tiledk_warptile[0], tiledk_wg_m, tiledk_wg_n, tiledk_bm, tiledk_bn, tiledk_bk);
+         };
+ 
+         if (device->tiledK_support) {
+@@ -4784,6 +4791,7 @@ vk_device ggml_vk_get_device(size_t idx) {
+         bool shader_float8_extension = false;
+         bool workgroup_memory_explicit_layout_support = false;
+         bool shader_clock_support = false;
++        bool split_barrier_ext = false;
+ 
+         for (const auto& properties : ext_props) {
+             if (strcmp("VK_KHR_maintenance4", properties.extensionName) == 0) {
+@@ -4856,6 +4864,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+                 device->memory_priority = true;
+             } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
+                 device->external_memory_host = true;
++            } else if (strcmp(VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME, properties.extensionName) == 0) {
++                split_barrier_ext = true;
+             } else if (strcmp("VK_KHR_external_semaphore_fd", properties.extensionName) == 0) {
+                 device->external_semaphore = true;
+ #if defined(VK_EXT_shader_64bit_indexing)
+@@ -5160,6 +5170,14 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device_extensions.push_back(VK_NV_COOPERATIVE_MATRIX_DECODE_VECTOR_EXTENSION_NAME);
+         }
+ 
++        VkPhysicalDeviceShaderSplitBarrierFeaturesEXT split_barrier_features {};
++        split_barrier_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT;
++        if (split_barrier_ext) {
++            last_struct->pNext = (VkBaseOutStructure *)&split_barrier_features;
++            last_struct = (VkBaseOutStructure *)&split_barrier_features;
++            device_extensions.push_back(VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME);
++        }
++
+ #if defined(VK_KHR_shader_bfloat16)
+         VkPhysicalDeviceShaderBfloat16FeaturesKHR bfloat16_features {};
+         bfloat16_features.pNext = nullptr;
+@@ -5610,9 +5628,25 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device_extensions.push_back("VK_KHR_cooperative_matrix");
+         }
+ #endif
++#if defined(GGML_VULKAN_SPLIT_BARRIER_GLSLC_SUPPORT)
++        const bool split_barrier_glslc = true;
++#else
++        const bool split_barrier_glslc = false;
++#endif
++        const bool split_barrier_feature = split_barrier_ext && split_barrier_features.shaderSplitBarrier;
++        const bool tiledk_possible = device->tiledK_support;
++        if (device->tiledK_support && !(split_barrier_glslc && split_barrier_feature)) {
++            device->tiledK_support = false;
++        }
+         if (device->tiledK_support) {
+             device_extensions.push_back("VK_QCOM_cooperative_matrix_conversion");
+         }
++        split_barrier_features.shaderSplitBarrier = device->tiledK_support;
++        GGML_LOG_INFO("ggml_vulkan: %zu TiledK: %d | VK_EXT_shader_split_barrier on device: %d | shaderSplitBarrier feature: %d | GL_EXT_split_barrier in glslc: %d\n",
++                      idx, device->tiledK_support, split_barrier_ext, split_barrier_feature, split_barrier_glslc);
++        if (tiledk_possible && !device->tiledK_support) {
++            GGML_LOG_INFO("ggml_vulkan: %zu TiledK disabled: the tiledk shader needs split barrier support\n", idx);
++        }
+         device->name = GGML_VK_NAME + std::to_string(idx);
+ 
+         device_create_info
+@@ -7466,6 +7500,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         pipeline = tiledk_pipeline;
+         GGML_ASSERT(ne10 % pipeline->align == 0);
+         split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, false);
++        VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16: tiledk " << pipeline->name << " m=" << ne01 << " n=" << ne11 << " k=" << ne10 << " split_k=" << split_k << " wg_denoms=" << pipeline->wg_denoms[0] << "x" << pipeline->wg_denoms[1]);
+     } else {
+         GGML_ASSERT(mmp_map != nullptr);
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/feature-tests/split_barrier.comp b/ggml/src/ggml-vulkan/vulkan-shaders/feature-tests/split_barrier.comp
+new file mode 100644
+index 000000000..55453e2d5
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/feature-tests/split_barrier.comp
+@@ -0,0 +1,11 @@
++#version 450
++
++#extension GL_KHR_memory_scope_semantics : require
++#extension GL_EXT_split_barrier : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++void main() {
++    controlBarrierArrive(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
++    controlBarrierWait(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_tiledk.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_tiledk.comp
+index 4510eafef..c28ccce44 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_tiledk.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_tiledk.comp
+@@ -10,11 +10,14 @@
+ #extension GL_KHR_shader_subgroup_basic : enable
+ 
+ #extension GL_QCOM_cooperative_matrix_conversion : require
++#extension GL_EXT_split_barrier : enable
+ 
+ #include "types.glsl"
+ #include "tiledk_layout.glsl"
+ 
+-#define TILES_PER_BLOCK (QUANT_K / TILEK)
++#if QUANT_K != 2 * TILEK
++#error "A block must hold two TILEK strips"
++#endif
+ 
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
+@@ -58,8 +61,26 @@ layout(constant_id = 9)  const uint TK = 16;
+ layout(constant_id = 10) const uint WARP = 64;
+ layout(constant_id = 11) const bool ALIGNED = true;
+ 
++float16_t vecA[QUANT_K];
++
++void unpack_a(const uint16_t vuh[8], const float16_t d) {
++    [[unroll]] for (uint i = 0; i < QUANT_K / 8; i++) {
++        const uint vui = uint(vuh[2 * i]) | (uint(vuh[2 * i + 1]) << 16);
++        const f16vec4 v0 = (f16vec4(unpack8((vui >> 0) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
++        const f16vec4 v1 = (f16vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
++        vecA[4 * i + 0]  = v0.x;
++        vecA[4 * i + 1]  = v0.y;
++        vecA[4 * i + 2]  = v0.z;
++        vecA[4 * i + 3]  = v0.w;
++        vecA[4 * i + 16] = v1.x;
++        vecA[4 * i + 17] = v1.y;
++        vecA[4 * i + 18] = v1.z;
++        vecA[4 * i + 19] = v1.w;
++    }
++}
++
+ void main() {
+-    if (BM != TM || BN != TN || TK != TILEK || gl_NumSubgroups != 1) {
++    if (BM % TM != 0 || BN % TN != 0 || TK != TILEK || gl_NumSubgroups != (BM / TM) * (BN / TN)) {
+         return;
+     }
+ 
+@@ -78,57 +99,67 @@ void main() {
+     const uint ik = gl_WorkGroupID.x / blocks_m;
+     const uint ic = gl_WorkGroupID.y;
+ 
++    const uint warp_r = gl_SubgroupID % (BM / TM);
++    const uint warp_c = gl_SubgroupID / (BM / TM);
++
+     const uint lane = gl_SubgroupInvocationID;
+ 
+     const uint start_k = ik * p.k_split;
+     const uint end_k = min(p.K, (ik + 1) * p.k_split);
+ 
+-    uint ib = (batch_idx_a * p.batch_stride_a + (ir * BM + lane) * p.stride_a + start_k) / QUANT_K;
+-    uint pos_b = batch_idx * p.batch_stride_b + start_k * p.N + (ic * BN + lane) * TILEK;
++    // Rows past M load row M - 1. The store skips them.
++    const uint row_a = min(ir * BM + warp_r * TM + lane, p.M - 1);
++    uint ib = (batch_idx_a * p.batch_stride_a + row_a * p.stride_a + start_k) / QUANT_K;
++    uint pos_b = batch_idx * p.batch_stride_b + start_k * p.N + (ic * BN + warp_c * TN + lane) * TILEK;
+ 
+     coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> matA;
+     coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> matB;
+     coopmat<float16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> matC =
+         coopmat<float16_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+ 
+-    float16_t vecA[QUANT_K];
+     float16_t vecA_tile[TK];
+     float16_t vecB[TK];
++    uint16_t vuh[8];
++    float16_t d;
+ 
+-    for (uint k = start_k; k < end_k; k += QUANT_K) {
+-        const float16_t d = data_a_packed16[ib].d;
+-        [[unroll]] for (uint i = 0; i < QUANT_K / 8; i++) {
+-            const uint vui = uint(data_a_packed16[ib].qs[2 * i]) | (uint(data_a_packed16[ib].qs[2 * i + 1]) << 16);
+-            const f16vec4 v0 = (f16vec4(unpack8((vui >> 0) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
+-            const f16vec4 v1 = (f16vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - float16_t(8.0f)) * d;
+-            vecA[4 * i + 0]  = v0.x;
+-            vecA[4 * i + 1]  = v0.y;
+-            vecA[4 * i + 2]  = v0.z;
+-            vecA[4 * i + 3]  = v0.w;
+-            vecA[4 * i + 16] = v1.x;
+-            vecA[4 * i + 17] = v1.y;
+-            vecA[4 * i + 18] = v1.z;
+-            vecA[4 * i + 19] = v1.w;
+-        }
+-        ib += 1;
++    // Adreno gives wrong results or hangs on large dispatches without a full barrier before the split barriers.
++    barrier();
+ 
+-        [[unroll]] for (uint t = 0; t < TILES_PER_BLOCK; t++) {
+-            extractSubArrayQCOM(vecA, t * TILEK, vecA_tile);
++    for (uint k = start_k; k < end_k; k += TK) {
++        const bool new_block = k % QUANT_K == 0;
+ 
+-            [[unroll]] for (uint kk = 0; kk < TK; kk++) {
+-                vecB[kk] = data_b[pos_b + kk];
++        [[unroll]] for (uint kk = 0; kk < TK; kk++) {
++            vecB[kk] = data_b[pos_b + kk];
++        }
++        pos_b += TILEK * p.N;
++
++        if (new_block) {
++            d = data_a_packed16[ib].d;
++            [[unroll]] for (uint i = 0; i < 8; i++) {
++                vuh[i] = data_a_packed16[ib].qs[i];
+             }
+-            pos_b += TILEK * p.N;
++            ib += 1;
++        }
+ 
+-            vectorToCoopmatQCOM(vecA_tile, matA);
+-            vectorToCoopmatQCOM(vecB, matB);
++        controlBarrierArrive(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+ 
+-            matC = coopMatMulAdd(matA, matB, matC);
++        if (new_block) {
++            unpack_a(vuh, d);
++            extractSubArrayQCOM(vecA, 0, vecA_tile);
++        } else {
++            extractSubArrayQCOM(vecA, TILEK, vecA_tile);
+         }
++
++        vectorToCoopmatQCOM(vecA_tile, matA);
++        vectorToCoopmatQCOM(vecB, matB);
++
++        matC = coopMatMulAdd(matA, matB, matC);
++
++        controlBarrierWait(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+     }
+ 
+-    const uint dr = ir * BM;
+-    const uint dc = ic * BN;
++    const uint dr = ir * BM + warp_r * TM;
++    const uint dc = ic * BN + warp_c * TN;
+ 
+     const uint offsets = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
+ 
+-- 
+2.51.0
+
