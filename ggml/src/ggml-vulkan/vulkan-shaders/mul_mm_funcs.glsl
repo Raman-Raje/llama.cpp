@@ -24,6 +24,38 @@ void store_a(uint m, uint k_pair, FLOAT_TYPEV2 value) {
 }
 #endif
 
+#if defined(MULMAT_QUANT) || defined(COOPMAT_QCOM_TILEDK)
+// The q4_0 load and unpack are separate, so that a split barrier can go between them.
+#ifdef COOPMAT_QCOM_TILEDK
+#define DQ_TYPE   float16_t
+#define DQ_TYPEV4 f16vec4
+#else
+#define DQ_TYPE   float
+#define DQ_TYPEV4 vec4
+#endif
+
+DQ_TYPE load_a_q4_0_scale(const uint idx) {
+    return DQ_TYPE(a_q4_0_p16.data[idx / 4].d);
+}
+
+uint load_a_q4_0(const uint idx) {
+    const uint ib = idx / 4;
+    const uint iqs = idx & 0x03;
+    return uint(a_q4_0_p16.data[ib].qs[2*iqs]) | (uint(a_q4_0_p16.data[ib].qs[2*iqs + 1]) << 16);
+}
+
+void unpack_a_q4_0(const uint col, const uint row, const uint vui, const DQ_TYPE d) {
+    const uint k_pair = row * 2;
+    const DQ_TYPEV4 v0 = (DQ_TYPEV4(unpack8(vui & 0x0F0F0F0F)) - DQ_TYPE(8.0f)) * d;
+    const DQ_TYPEV4 v1 = (DQ_TYPEV4(unpack8((vui >> 4) & 0x0F0F0F0F)) - DQ_TYPE(8.0f)) * d;
+
+    store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
+    store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
+    store_a(col, k_pair + 8, FLOAT_TYPEV2(v1.xy));
+    store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.zw));
+}
+#endif
+
 void load_a(const uint pos_a, const uint row, const uint col, const uint idx_m, const uint block, const uint end_k) {
 #if defined(DATA_A_F32) || defined(DATA_A_F16)
 #if LOAD_VEC_A == 8
@@ -375,20 +407,7 @@ void load_a(const uint pos_a, const uint row, const uint col, const uint idx_m, 
 #else
     if (MmTypeA == GGML_TYPE_Q4_0) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
-        const uint k_pair = row * mm_load_vec_a() / 4;
-
-        const uint ib = idx / 4;
-        const uint iqs = idx & 0x03;
-
-        const float d = float(a_q4_0_p16.data[ib].d);
-        const uint vui = uint(a_q4_0_p16.data[ib].qs[2*iqs]) | (uint(a_q4_0_p16.data[ib].qs[2*iqs + 1]) << 16);
-        const vec4 v0 = (vec4(unpack8(vui & 0x0F0F0F0F)) - 8.0f) * d;
-        const vec4 v1 = (vec4(unpack8((vui >> 4) & 0x0F0F0F0F)) - 8.0f) * d;
-
-        store_a(col, k_pair, FLOAT_TYPEV2(v0.xy));
-        store_a(col, k_pair + 1, FLOAT_TYPEV2(v0.zw));
-        store_a(col, k_pair + 8, FLOAT_TYPEV2(v1.xy));
-        store_a(col, k_pair + 9, FLOAT_TYPEV2(v1.zw));
+        unpack_a_q4_0(col, row, load_a_q4_0(idx), load_a_q4_0_scale(idx));
     } else if (MmTypeA == GGML_TYPE_Q4_1) {
         const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
         const uint k_pair = row * mm_load_vec_a() / 4;

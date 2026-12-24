@@ -1,5 +1,6 @@
 #version 450
 
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
 
@@ -10,12 +11,11 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 
 #extension GL_QCOM_cooperative_matrix_conversion : require
+#extension GL_EXT_split_barrier : require
 
 #include "types.glsl"
 #include "tiledk_layout.glsl"
 #include "ggml_type_ids.glsl"
-
-#define TILES_PER_BLOCK (QUANT_K / TILEK)
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -91,10 +91,6 @@ float16_t a_row[QUANT_K];
 #include "mul_mm_funcs.glsl"
 
 void main() {
-    if (BM != TM || BN != TN || TK != TILEK || gl_NumSubgroups != 1) {
-        return;
-    }
-
     const uint batch_idx = gl_WorkGroupID.z + p.base_work_group_z;
 
     const uint i13 = batch_idx / p.ne12;
@@ -110,13 +106,16 @@ void main() {
     const uint ik = gl_WorkGroupID.x / blocks_m;
     const uint ic = gl_WorkGroupID.y;
 
+    const uint warp_r = gl_SubgroupID % (BM / TM);
+    const uint warp_c = gl_SubgroupID / (BM / TM);
+
     const uint lane = gl_SubgroupInvocationID;
 
     const uint start_k = ik * p.k_split;
     const uint end_k = min(p.K, (ik + 1) * p.k_split);
 
-    uint pos_a = (batch_idx_a * p.batch_stride_a + ir * BM * p.stride_a + start_k) / mm_load_vec_a();
-    uint pos_b = batch_idx * p.batch_stride_b + start_k * p.N + (ic * BN + lane) * TILEK;
+    uint idx_a = (batch_idx_a * p.batch_stride_a + (ir * BM + warp_r * TM + lane) * p.stride_a + start_k) / mm_load_vec_a();
+    uint pos_b = batch_idx * p.batch_stride_b + start_k * p.N + (ic * BN + warp_c * TN + lane) * TILEK;
 
     coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> matA;
     coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> matB;
@@ -125,37 +124,45 @@ void main() {
 
     float16_t vecA_tile[TK];
     float16_t vecB[TK];
+    float16_t d;
 
-    for (uint k = start_k; k < end_k; k += QUANT_K) {
-        const uint row_a = ir * BM + lane;
-        if (row_a < p.M) {
-            [[unroll]] for (uint slice = 0; slice < QUANT_K / mm_load_vec_a(); ++slice) {
-                load_a(pos_a, slice, lane, row_a, k, end_k);
+    for (uint k = start_k; k < end_k; k += TK) {
+        [[unroll]] for (uint kk = 0; kk < TK; kk++) {
+            vecB[kk] = data_b[pos_b + kk];
+        }
+        pos_b += TILEK * p.N;
+
+        const bool new_block = k % QUANT_K == 0;
+        uint qs[QUANT_K / 8];
+        if (new_block) {
+            d = load_a_q4_0_scale(idx_a);
+            [[unroll]] for (uint slice = 0; slice < QUANT_K / 8; ++slice) {
+                qs[slice] = load_a_q4_0(idx_a + slice);
             }
+            idx_a += QUANT_K / mm_load_vec_a();
+        }
+
+        // Keep the loads of all subgroups in step, but let the unpack and matmul overlap the wait.
+        controlBarrierArrive(gl_ScopeWorkgroup, gl_ScopeWorkgroup, 0, 0);
+
+        if (new_block) {
+            [[unroll]] for (uint slice = 0; slice < QUANT_K / 8; ++slice) {
+                unpack_a_q4_0(lane, slice, qs[slice], d);
+            }
+            extractSubArrayQCOM(a_row, 0, vecA_tile);
         } else {
-            [[unroll]] for (uint i = 0; i < QUANT_K; ++i) {
-                a_row[i] = float16_t(0.0f);
-            }
+            extractSubArrayQCOM(a_row, TILEK, vecA_tile);
         }
-        pos_a += QUANT_K / mm_load_vec_a();
 
-        [[unroll]] for (uint t = 0; t < TILES_PER_BLOCK; t++) {
-            extractSubArrayQCOM(a_row, t * TILEK, vecA_tile);
+        vectorToCoopmatQCOM(vecA_tile, matA);
+        vectorToCoopmatQCOM(vecB, matB);
 
-            [[unroll]] for (uint kk = 0; kk < TK; kk++) {
-                vecB[kk] = data_b[pos_b + kk];
-            }
-            pos_b += TILEK * p.N;
-
-            vectorToCoopmatQCOM(vecA_tile, matA);
-            vectorToCoopmatQCOM(vecB, matB);
-
-            matC = coopMatMulAdd(matA, matB, matC);
-        }
+        matC = coopMatMulAdd(matA, matB, matC);
+        controlBarrierWait(gl_ScopeWorkgroup, gl_ScopeWorkgroup, 0, 0);
     }
 
-    const uint dr = ir * BM;
-    const uint dc = ic * BN;
+    const uint dr = ir * BM + warp_r * TM;
+    const uint dc = ic * BN + warp_c * TN;
 
     const uint offsets = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
 

@@ -95,7 +95,13 @@ if (Vulkan_FOUND)
         "GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT"
     )
 
-    if (GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    test_shader_extension_support(
+        "GL_EXT_split_barrier"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/split_barrier.comp"
+        "GGML_VULKAN_SPLIT_BARRIER_GLSLC_SUPPORT"
+    )
+
+    if (GGML_VULKAN_COOPMAT_GLSLC_SUPPORT AND GGML_VULKAN_SPLIT_BARRIER_GLSLC_SUPPORT)
         test_shader_extension_support(
             "GL_QCOM_cooperative_matrix_conversion"
             "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat_tiledk_conversion.comp"

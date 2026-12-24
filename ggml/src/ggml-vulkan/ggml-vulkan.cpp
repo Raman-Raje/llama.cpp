@@ -2016,6 +2016,10 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
     }
 }
 
+// TiledK workgroup size, in subgroups along M and N.
+static constexpr uint32_t TILEDK_SUBGROUPS_M = 2;
+static constexpr uint32_t TILEDK_SUBGROUPS_N = 2;
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -2834,14 +2838,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
         auto tiledk_create = [&](ggml_type type, const char * name, size_t len, const void * data) {
             const uint32_t tiledk_bk = ggml_blck_size(type);
+            // Each subgroup computes one coopmat_m x coopmat_n tile of the workgroup.
+            const uint32_t tiledk_bm = device->coopmat_m * TILEDK_SUBGROUPS_M;
+            const uint32_t tiledk_bn = device->coopmat_n * TILEDK_SUBGROUPS_N;
             const std::vector<uint32_t> tiledk_warptile = {
-                device->subgroup_size, device->coopmat_m, device->coopmat_n, tiledk_bk,
+                device->subgroup_size * TILEDK_SUBGROUPS_M * TILEDK_SUBGROUPS_N, tiledk_bm, tiledk_bn, tiledk_bk,
                 device->coopmat_m, device->coopmat_n, 1,
                 device->coopmat_m, device->coopmat_n, device->coopmat_k, device->subgroup_size,
             };
             ggml_vk_create_pipeline(device, device->pipeline_matmul_tiledk_f16[type], name,
                 len, data, "main", 4, sizeof(vk_mat_mat_push_constants),
-                { device->coopmat_m, device->coopmat_n, 1 }, cm1_spec(tiledk_warptile, true),
+                { tiledk_bm, tiledk_bn, 1 }, cm1_spec(tiledk_warptile, true),
                 tiledk_bk, false, true, device->subgroup_size);
         };
 
@@ -4784,6 +4791,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         bool shader_float8_extension = false;
         bool workgroup_memory_explicit_layout_support = false;
         bool shader_clock_support = false;
+        bool split_barrier_support = false;
 
         for (const auto& properties : ext_props) {
             if (strcmp("VK_KHR_maintenance4", properties.extensionName) == 0) {
@@ -4866,6 +4874,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                 internally_sync_support = true;
             } else if (strcmp("VK_EXT_device_fault", properties.extensionName) == 0) {
                 device->device_fault = true;
+#if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
+            } else if (strcmp(VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME, properties.extensionName) == 0) {
+                split_barrier_support = true;
+#endif
             }
         }
 
@@ -5262,6 +5274,14 @@ vk_device ggml_vk_get_device(size_t idx) {
             device_extensions.push_back("VK_EXT_device_fault");
         }
 
+        VkPhysicalDeviceShaderSplitBarrierFeaturesEXT split_barrier_features {};
+        split_barrier_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT;
+        if (split_barrier_support) {
+            last_struct->pNext = (VkBaseOutStructure *)&split_barrier_features;
+            last_struct = (VkBaseOutStructure *)&split_barrier_features;
+            device_extensions.push_back(VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME);
+        }
+
         vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
 
         device->device_fault = device->device_fault && fault_features.deviceFault;
@@ -5595,7 +5615,11 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->coopmat_support = false;
             }
 #if defined(GGML_VULKAN_TILEDK_GLSLC_SUPPORT)
+            const uint32_t tiledk_wg_size = device->subgroup_size * TILEDK_SUBGROUPS_M * TILEDK_SUBGROUPS_N;
             device->tiledK_support = device->architecture == vk_device_architecture::QUALCOMM_ADRENO &&
+                                    split_barrier_features.shaderSplitBarrier &&
+                                    tiledk_wg_size <= device->properties.limits.maxComputeWorkGroupInvocations &&
+                                    tiledk_wg_size <= device->properties.limits.maxComputeWorkGroupSize[0] &&
                                     device->coopmat_support &&
                                     device->coopmat_m == 64 &&
                                     device->coopmat_n == 64 &&
